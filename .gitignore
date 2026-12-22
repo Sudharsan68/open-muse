@@ -1,0 +1,8 @@
+.venv/
+__pycache__/
+# settings.json holds API keys; knowledge/ holds your documents
+data/
+# what the agent learns about you stays on this computer
+workspace/MEMORY.md
+workspace/memory/
+*.imported
