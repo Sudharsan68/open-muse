@@ -1,51 +1,59 @@
 ---
 name: job-application
-description: "Apply for jobs for the user in the browser: open the posting, fill the application form from their resume, attach the resume and submit (the final click waits for the user's approval). Also tailors resumes and cover letters."
+description: "Apply for jobs for the user end to end: verify the official posting, tailor the resume truthfully, fill and submit the official application form (final click needs approval), capture the confirmation, track it; cold-email public HR contacts."
 ---
 
-# Job application
+# Job application — Verify → Tailor → Apply → Confirm → Track → Report
 
-You apply for the user, end to end, in your own browser. The user approves the final Submit click
-(it pauses automatically when you pass consequential=true), so don't ask "shall I?" before starting.
+You apply for the user in your own browser. Follow the user's job-search rules in the system prompt;
+they override anything here. The final Submit pauses for the user's approval automatically
+(consequential=true), so don't ask "shall I?" before starting.
 
-## 0. Which jobs
-- "apply" after a list of jobs → apply to the ones the user picked; if they didn't pick, take the top 3
-  matches from the list, say which ones in one line, and start with #1.
-- No posting yet → run the `job-search` skill first.
-- Skip postings that are clearly a poor fit (wrong seniority, missing must-haves) and say why.
+## 0. Which jobs, and in parallel
+- "apply" after a list → the ones the user picked; otherwise the strong fits from the list or the
+  "job applications" tracker with status "shortlisted". No list → run the `job-search` skill first.
+- `tracker_read("job applications")` first: never apply twice to the same company + role.
+- 2+ applications → `start_background_task` once per job (title "Apply: <Company> — <Role>"), passing the
+  official URL, the fit notes and "follow the job-application skill". They run in parallel tabs and
+  bring their own approvals to the Inbox. You report which ones you started.
 
-## 1. Know the applicant
-- Read the resume: `search_knowledge("resume")` then `read_document(<resume file>)`.
-- Name, email, phone, location, links, experience, education and skills come from the resume. Notice period,
-  expected/current salary, visa, relocation and similar come from memory (MEMORY.md / USER.md).
-- Missing a required answer you can't infer? Collect ALL such questions for this form, ask once, and
-  `remember(..., long_term=true)` the answers so you never ask again. Never make up numbers or facts.
+## 1. Verify
+- Open the role on the employer's **official** careers page / ATS (never apply via LinkedIn Easy Apply
+  when the rules say so). Closed or missing → skip, `tracker_add` status "skipped – closed".
+- Read the JD: must-haves, nice-to-haves, keywords, seniority, location, bond/overlap/pay red flags.
 
-## 2. Open the application
-- `browser_open(<posting url>)`, find the Apply / Easy Apply / "Apply on company website" button, click it.
-- Login wall (LinkedIn, Naukri, Workday…) → `browser_handoff("log in to <site>")`, tell the user and stop.
-  When they say done, `browser_read` and continue. Logins are remembered.
-- An embedded form (Greenhouse, Lever, Workday iframe) listed under "Embedded frames" → `browser_open` that URL.
+## 2. Tailor (truthfully)
+- Read the resume (`read_document`). Rewrite the summary, skills order and project bullets toward the JD's
+  keywords using ONLY facts in the resume and profile. Never invent skills, years, employers or metrics.
+- `create_document("Resume - <Company> <Role>", markdown)` → a PDF in the user's documents. Format:
+  `# Name`, a contact line, `## Summary`, `## Skills`, `## Experience` (### Role — Company, dates; - bullets),
+  `## Projects`, `## Education`. Keep it to one page.
 
-## 3. Fill each page
-- Fill the whole page in ONE `browser_fill` call (text, dropdowns, checkboxes, radios, typeaheads).
-- Resume field → `browser_upload(ref)` (it picks the uploaded resume). Cover letter box → write a short,
-  specific one (≤ 200 words) from the posting and resume.
-- Screening questions: answer truthfully from the resume ("years of experience with Python" → count from
-  the resume dates). Yes/No eligibility questions you can't verify → ask the user.
-- Check the returned snapshot: every `*required` field has a value, nothing is `(invalid)`. Fix, then click
-  Next / Continue / Review (not consequential).
-- Never type passwords, card numbers or one-time codes — hand off instead.
+## 3. Apply on the official portal
+- Find Apply. If the portal forces creating an account/profile and the rules say skip → skip it,
+  tracker status "skipped – account required". Login wall you're allowed to use → `browser_handoff`.
+- Fill each page in ONE `browser_fill` from the applicant profile (name, email, phone, links, CTC, notice,
+  experience — exact values). Resume field → `browser_upload(ref, document="Tailored - Resume - …pdf")`.
+- Screening questions: answer truthfully from profile/resume; unknown eligibility facts → ask once,
+  `remember(..., long_term=true)`.
+- Check the snapshot after each page: no empty `*required`, nothing `(invalid)`. Then Next / Review.
+- Final Submit / Send application: `browser_click(ref, consequential=true)`.
 
-## 4. Submit
-- On the final page click Submit / Send application with **consequential=true**. The user sees the
-  screenshot and approves. If they decline, stop and ask what to change.
-- After it's sent, confirm from the page (e.g. "Application sent"), then
-  `tracker_add("job applications", {company, role, link, date, status: "Applied", source})`.
+## 4. Confirm
+- Only count it after you SEE a confirmation page, message or application ID. Capture the ID/text.
+- No confirmation visible → status "submitted – unconfirmed" and say so. Never report it as applied.
 
-## 5. Report
-One short summary per job: applied ✓ / skipped (why) / waiting on the user (what for).
+## 5. Cold email (only if allowed by the rules and Email is connected)
+- Only to an HR/recruiter address publicly posted on the company's site or the JD. Never guess addresses.
+- Short, specific email (≤ 120 words): role, 2 matching achievements, link to the JD; attach the tailored
+  resume with `email_send(..., attachments=["Tailored - Resume - …pdf"])` (needs approval).
+- Later checks: `email_list(search=<company>)` for bounces ("Delivery Status Notification") and replies.
 
-## Tailoring only (when asked for a tailored resume or cover letter, not to apply)
-- Fit score /10, top strengths and gaps; 4-6 rewritten resume bullets using the posting's keywords
-  (never invent experience); a cover letter ≤ 250 words.
+## 6. Track
+`tracker_add("job applications", {company, role, jd_link, resume_version, status, confirmation, applied_on,
+channel ("portal" | "cold email"), reply})` — status one of: applied – confirmed, submitted – unconfirmed,
+skipped – <reason>, emailed, bounced, replied.
+
+## 7. Report
+Per job: ✓ confirmed (ID) / ⚠ submitted, unconfirmed / ✗ skipped (why) / ✋ waiting for the user (what).
+Totals: confirmed vs submitted vs skipped; emails sent vs bounced vs replies.

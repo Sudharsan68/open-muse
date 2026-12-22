@@ -374,19 +374,29 @@ class EmailConnector(Connector):
         return (f"From: {self._hdr(msg['From'])}\nTo: {self._hdr(msg['To'])}\nDate: {msg['Date']}\n"
                 f"Subject: {self._hdr(msg['Subject'])}\n\n{text[:10000]}")
 
-    def send_email(self, to: str, subject: str, body: str) -> str:
+    def send_email(self, to: str, subject: str, body: str, attachments: list | None = None) -> str:
+        import mimetypes
         import smtplib
         from email.message import EmailMessage
+
+        from .web import resolve_document
 
         msg = EmailMessage()
         msg["From"], msg["To"], msg["Subject"] = self.cfg["address"], to, subject
         msg.set_content(body)
+        names = []
+        for a in attachments or []:
+            path = resolve_document(str(a))
+            ctype = (mimetypes.guess_type(path.name)[0] or "application/octet-stream").split("/")
+            msg.add_attachment(path.read_bytes(), maintype=ctype[0], subtype=ctype[1], filename=path.name)
+            names.append(path.name)
         with smtplib.SMTP(self.cfg.get("smtp_host") or "smtp.gmail.com", int(self.cfg.get("smtp_port") or 587),
                           timeout=TIMEOUT) as s:
             s.starttls()
             s.login(self.cfg["address"], self.cfg["password"])
             s.send_message(msg)
-        return f"Sent to {to}."
+        return f"Handed to the mail server for {to}" + (f" with {', '.join(names)}" if names else "") + (
+            ". Sent is not delivered: check email_list later for bounces or replies.")
 
     def tools(self):
         return [
@@ -395,8 +405,10 @@ class EmailConnector(Connector):
              self.list_emails),
             (_tool("email_read", "Read one email by the id shown in email_list.", {"email_id": {"type": "string"}},
                    ["email_id"]), self.read_email),
-            (_tool("email_send", "Send an email. Requires the user's approval.",
-                   {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"}},
+            (_tool("email_send", "Send an email, optionally attaching the user's documents by file name "
+                                 "(e.g. a tailored resume). Requires the user's approval.",
+                   {"to": {"type": "string"}, "subject": {"type": "string"}, "body": {"type": "string"},
+                    "attachments": {"type": "array", "items": {"type": "string"}}},
                    ["to", "subject", "body"]), self.send_email),
         ]
 

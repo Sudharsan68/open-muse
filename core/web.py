@@ -239,6 +239,19 @@ SNAPSHOT_JS = r"""
 """
 
 
+_tab = threading.local()
+MAX_TABS = 8
+
+
+def set_tab(key: str) -> None:
+    """Every task (a chat run, a sub-agent, a scheduled task) works in its own tab of the shared browser."""
+    _tab.key = key
+
+
+def current_tab() -> str:
+    return getattr(_tab, "key", "main")
+
+
 class _Browser:
     def __init__(self, visible: bool):
         self.visible = visible
@@ -256,16 +269,24 @@ class _Browser:
                 ctx = p.chromium.launch_persistent_context(
                     str(DATA_DIR / "browser-profile"), headless=not self.visible,
                     viewport={"width": 1280, "height": 860}, user_agent=UA["User-Agent"])
-                page = ctx.pages[0] if ctx.pages else ctx.new_page()
+                first = ctx.pages[0] if ctx.pages else ctx.new_page()
+                pages: dict = {"main": first}
                 self.ready.set_result(True)
                 while True:
-                    fn, args, fut = self.q.get()
+                    fn, args, fut, tab = self.q.get()
                     if fn is None:
                         ctx.close()
                         fut.set_result(True)
                         return
-                    if page.is_closed():
-                        page = ctx.new_page()
+                    page = pages.pop(tab, None)
+                    if page is None or page.is_closed():
+                        page = first if tab == "main" and not first.is_closed() else ctx.new_page()
+                    pages[tab] = page  # re-inserted last = most recently used
+                    while len(pages) > MAX_TABS:
+                        old_key = next(iter(pages))
+                        old = pages.pop(old_key)
+                        if old is not first:
+                            old.close()
                     try:
                         fut.set_result(fn(page, *args))
                     except Exception as e:
@@ -274,9 +295,9 @@ class _Browser:
             if not self.ready.done():
                 self.ready.set_exception(e)
 
-    def call(self, fn, *args, timeout: int = 90):
+    def call(self, fn, *args, timeout: int = 90, tab: str | None = None):
         fut: Future = Future()
-        self.q.put((fn, args, fut))
+        self.q.put((fn, args, fut, tab or current_tab()))
         return fut.result(timeout=timeout)
 
     def close(self):
@@ -353,9 +374,9 @@ def _result(page) -> dict:
     return {"text": text, "screenshot": shot, "url": page.url, "title": page.title()}
 
 
-def preview(visible: bool, ref) -> str:
+def preview(visible: bool, ref, tab: str | None = None) -> str:
     """Screenshot with element `ref` outlined — shown on the approval card before a consequential click."""
-    return browser(visible).call(_shot, ref, timeout=30)
+    return browser(visible).call(_shot, ref, timeout=30, tab=tab)
 
 
 def _open(page, url):
@@ -466,9 +487,10 @@ def resolve_document(name: str = "") -> Path:
         hit = next((p for p in files if p.name.lower() == n), None) or next((p for p in files if n in p.name.lower()), None)
         if hit:
             return hit
-    hit = next((p for p in files if re.search(r"resume|cv|curriculum", p.name, re.I)), None)
+    base = [p for p in files if not p.name.startswith("Tailored - ")]  # default = the user's own resume
+    hit = next((p for p in base if re.search(r"resume|cv|curriculum", p.name, re.I)), None)
     if hit or not name:
-        return hit or next((p for p in files if p.suffix.lower() in (".pdf", ".docx")), files[0])
+        return hit or next((p for p in base or files if p.suffix.lower() in (".pdf", ".docx")), files[0])
     raise FileNotFoundError(f"No document like {name!r}. Available: {[p.name for p in files]}")
 
 
@@ -478,7 +500,7 @@ def handoff(visible_setting: bool, reason: str):
     url = ""
     if _browser and _browser.thread.is_alive():
         try:
-            url = _browser.call(lambda p: p.url, timeout=10)
+            url = _browser.call(lambda p: p.url, timeout=10)  # this task's tab
         except Exception:
             pass
     _force_visible = True

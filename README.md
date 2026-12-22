@@ -29,6 +29,7 @@ harness/
 ├── core/
 │   ├── agent.py            streaming tool loop, approvals, sub-agents, active memory
 │   ├── runner.py           background runs: every chat keeps working when you leave the page
+│   ├── documents.py        tailored resumes / cover letters as PDF or DOCX
 │   ├── scheduler.py        background tasks → inbox
 │   ├── store.py            conversations, spaces, inbox, activity log
 │   ├── trackers.py         tracker tables

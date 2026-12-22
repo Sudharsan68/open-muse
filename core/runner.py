@@ -8,7 +8,7 @@ from __future__ import annotations
 import threading
 import time
 
-from . import agent, store
+from . import agent, store, web
 from .config import load_settings
 
 
@@ -40,6 +40,7 @@ class Run:
             store.log("run", "save failed", str(e), "error", self.conv["id"])
 
     def _work(self):
+        web.set_tab(self.conv["id"])  # this chat's own browser tab
         settings = load_settings()
         space = store.get_space(self.conv.get("space_id"))
         title = self.conv.get("title") or "Task"

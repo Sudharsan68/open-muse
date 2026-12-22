@@ -18,7 +18,8 @@ import subprocess
 from pathlib import Path
 
 from core import agent, db, knowledge, runner, scheduler, store, trackers, web, workspace
-from core.config import PROVIDER_PRESETS, active_model, load_settings, new_id, save_settings
+from core.config import (DEFAULT_JOB_RULES, PROFILE_FIELDS, PROVIDER_PRESETS, active_model, load_settings, new_id,
+                         save_settings)
 from core.connectors import REGISTRY
 
 st.set_page_config(page_title="Harness", page_icon="✨", layout="wide", initial_sidebar_state="expanded")
@@ -310,7 +311,7 @@ def take_over(url: str):
     try:
         b = web.browser(True)
         if url:
-            b.call(web._open, url)
+            b.call(web._open, url, tab=ss.conv["id"])
     except Exception as e:
         ss.run_error = (ss.conv["id"], f"Couldn't open the browser window: {e}")
 
@@ -427,7 +428,8 @@ def approval_card(conv: dict, pending: dict):
             key = f"preview_{pending['id']}"
             if key not in ss:
                 try:
-                    ss[key] = web.preview(S["agent"].get("browser_visible", False), pending["args"]["ref"])
+                    ss[key] = web.preview(S["agent"].get("browser_visible", False), pending["args"]["ref"],
+                                          tab=conv["id"])
                 except Exception:
                     ss[key] = None
             prev = last_page(conv["messages"])
@@ -1004,10 +1006,52 @@ def page_connectors():
 
 
 # ============================================================================ settings
+def fill_profile_from_resume(prof: dict) -> str:
+    """Pull form-ready facts out of the uploaded resume into empty profile fields."""
+    path = web.resolve_document("")
+    text = knowledge.get_document_text(path.name, 12000)
+    keys = {k: label for k, label, _ in PROFILE_FIELDS}
+    raw = agent.quick(S, "Extract these fields from the resume below for job application forms. Use only what "
+                         "the resume states; empty string if absent; for total experience compute it exactly from "
+                         f"the dates. Reply with one JSON object with keys {list(keys)}.\n\n{text}")
+    m = re.search(r"\{.*\}", raw, re.S)
+    data = json.loads(m.group(0)) if m else {}
+    data = {k: ", ".join(map(str, v)) if isinstance(v, list) else v for k, v in data.items()}
+    filled = [keys[k] for k, v in data.items() if k in keys and str(v).strip() and not prof.get(k)]
+    for k, v in data.items():
+        if k in keys and str(v).strip() and not prof.get(k):
+            prof[k] = str(v).strip()
+    return f"Filled from {path.name}: {', '.join(filled)}" if filled else "Nothing new found in the resume."
+
+
 def page_settings():
     st.markdown("## Settings")
-    t_prof, t_models, t_oc, t_agent, t_appr, t_db = st.tabs(
-        ["Profile", "Models & API keys", "OpenClaw", "Agent", "Approvals", "Database"])
+    t_prof, t_job, t_models, t_oc, t_agent, t_appr, t_db = st.tabs(
+        ["Profile", "Job profile", "Models & API keys", "OpenClaw", "Agent", "Approvals", "Database"])
+
+    with t_job:
+        job = S.setdefault("job", {"profile": {}, "rules": DEFAULT_JOB_RULES})
+        prof = job.setdefault("profile", {})
+        st.caption("What application forms ask for. The agent fills forms with exactly these values and never "
+                   "inflates them. Stored only in data/settings.json on this computer.")
+        if st.button("Fill empty fields from my resume", icon=":material/auto_awesome:"):
+            with st.spinner("Reading your resume…"):
+                try:
+                    st.success(fill_profile_from_resume(prof))
+                    persist()
+                except Exception as e:
+                    st.error(str(e))
+        with st.form("jobprofile"):
+            c = st.columns(2)
+            vals = {}
+            for i, (k, label, hint) in enumerate(PROFILE_FIELDS):
+                vals[k] = c[i % 2].text_input(label, prof.get(k, ""), placeholder=hint or None)
+            rules = st.text_area("Job-search rules (the agent follows these strictly)", job.get("rules", ""), height=300)
+            if st.form_submit_button("Save", type="primary"):
+                prof.update({k: v.strip() for k, v in vals.items()})
+                job["rules"] = rules
+                persist()
+                st.success("Saved.")
 
     with t_db:
         st.caption("Chats, messages, spaces, trackers, tasks, inbox, activity and document search live in PostgreSQL. "
@@ -1077,6 +1121,15 @@ def page_settings():
                     S["models"].remove(m)
                     persist()
                     st.rerun()
+        if len(S["models"]) > 1:
+            ids = [None] + [m["id"] for m in S["models"]]
+            cur = S.get("fast_model_id") if S.get("fast_model_id") in ids else None
+            fast = st.selectbox("Fast model — titles, memory extraction and other small jobs (saves cost)", ids,
+                                index=ids.index(cur), format_func=lambda x: "Same as the main model" if x is None
+                                else next(f"{m['name']} · {m['model']}" for m in S["models"] if m["id"] == x))
+            if fast != S.get("fast_model_id"):
+                S["fast_model_id"] = fast
+                persist()
         st.markdown("#### Add a model")
         preset = st.selectbox("Provider", list(PROVIDER_PRESETS))
         with st.form("add_model", clear_on_submit=True):

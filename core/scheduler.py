@@ -9,7 +9,7 @@ import datetime as dt
 import threading
 import time
 
-from . import agent, db, store
+from . import agent, db, store, web
 from .config import load_settings, new_id
 
 NO_CHANGE = "NO_CHANGE"
@@ -50,6 +50,7 @@ def run_task(task: dict) -> str:
     try:
         settings = load_settings()
         conv = store.new_conversation(title=f"⏰ {task['name']}", task_id=task["id"])
+        web.set_tab(conv["id"])
         prompt = (f"{task['prompt']}\n\n(This is a scheduled background run of the task '{task['name']}'. "
                   f"Previous result:\n{task.get('last_result') or '(first run)'}\n\n"
                   f"If nothing new or noteworthy happened since the previous result, reply with exactly {NO_CHANGE}.)")
