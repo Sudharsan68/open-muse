@@ -17,8 +17,10 @@ Events yielded to the UI:
 """
 from __future__ import annotations
 
+import datetime as dt
 import json
 import re
+import time
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any, Callable, Iterator
@@ -44,6 +46,80 @@ class Tool:
 
 class ApiError(RuntimeError):
     pass
+
+
+class RateLimitError(ApiError):
+    """HTTP 429. `wait` = seconds until the provider says requests work again (None if unknown)."""
+
+    def __init__(self, text: str, wait: float | None, daily: bool, model: str = "", no_quota: bool = False):
+        super().__init__(text)
+        self.wait, self.daily, self.model, self.no_quota = wait, daily, model, no_quota
+
+    @property
+    def until(self) -> float:
+        return time.time() + (self.wait if self.wait is not None else 60)
+
+
+def _duration(v: str) -> float | None:
+    """'20', '1.5s', '6m0s', '1h2m3s', '250ms' → seconds."""
+    v = (v or "").strip()
+    if not v:
+        return None
+    if re.fullmatch(r"[\d.]+", v):
+        return float(v)
+    total, found = 0.0, False
+    for num, unit in re.findall(r"([\d.]+)(ms|h|m|s)", v):
+        found = True
+        total += float(num) * {"ms": .001, "h": 3600, "m": 60, "s": 1}[unit]
+    return total if found else None
+
+
+def _rate_limit(r, model: str) -> RateLimitError:
+    """Read how long to wait from headers or the JSON body (OpenRouter puts headers in error.metadata)."""
+    try:
+        data = r.json()
+    except ValueError:
+        data = {}
+    if isinstance(data, list):  # Google sends [{"error": {...}}]
+        data = data[0] if data else {}
+    err = data.get("error", {}) if isinstance(data, dict) else {}
+    msg = (err.get("message") if isinstance(err, dict) else str(err)) or r.text[:300]
+    details = (err.get("details") or []) if isinstance(err, dict) else []
+    meta = (err.get("metadata") or {}) if isinstance(err, dict) else {}
+    hdrs = {**{k.lower(): v for k, v in r.headers.items()},
+            **{k.lower(): v for k, v in (meta.get("headers") or {}).items()}}
+    wait = _duration(hdrs.get("retry-after", ""))
+    if wait is None:
+        for k in ("x-ratelimit-reset-requests", "x-ratelimit-reset-tokens"):
+            wait = wait if wait is not None else _duration(hdrs.get(k, ""))
+    reset = hdrs.get("x-ratelimit-reset")
+    if wait is None and reset and str(reset).replace(".", "").isdigit():
+        ts = float(reset)
+        ts = ts / 1000 if ts > 1e11 else ts  # milliseconds or seconds since epoch
+        wait = max(0.0, ts - time.time()) if ts > 1e9 else ts
+    for d in details if isinstance(details, list) else []:  # Google: RetryInfo / QuotaFailure
+        if isinstance(d, dict) and wait is None and d.get("retryDelay"):
+            wait = _duration(str(d["retryDelay"]))
+    quota_ids = " ".join(str(v.get("quotaId", "")) for d in details if isinstance(d, dict)
+                         for v in d.get("violations", []) if isinstance(v, dict))
+    no_quota = bool(re.search(r"limit:\s*0\b", msg))  # the plan doesn't include this model at all
+    daily = bool(re.search(r"per.?day|daily", msg + quota_ids, re.I)) or (wait or 0) > 15 * 60
+    if daily and wait is None and "googleapis" in r.url:  # Gemini daily quotas reset at midnight Pacific
+        now = dt.datetime.now(dt.timezone(dt.timedelta(hours=-8)))
+        wait = ((now + dt.timedelta(days=1)).replace(hour=0, minute=5, second=0) - now).total_seconds()
+    if no_quota:
+        text = (f"{model or 'This model'} isn't available on your plan — its free-tier quota is 0, so waiting "
+                "won't help. Pick another model in Settings → Models (Load models shows what your key can use, "
+                f"e.g. gemini-2.5-flash) or enable billing with the provider.\n\nProvider said: {msg[:300]}")
+        return RateLimitError(text, None, True, model, no_quota=True)
+    when = ""
+    if wait is not None:
+        at = dt.datetime.now() + dt.timedelta(seconds=wait)
+        when = f" It resets at {at:%H:%M}" + ("" if at.date() == dt.date.today() else f" on {at:%a %d %b}") + "."
+    kind = "daily request limit" if daily else "rate limit"
+    text = (f"{model or 'The model'} hit its {kind}.{when} Add another model in Settings → Models (used "
+            f"automatically as a fallback) or add credits with the provider.\n\nProvider said: {msg[:300]}")
+    return RateLimitError(text, wait, daily, model)
 
 
 # ------------------------------------------------------------ built-in tools
@@ -212,7 +288,7 @@ def _run_subagents(settings: dict, tasks: list[str]) -> str:
         out = ""
         for ev in run(settings, msgs, depth=1, on_approval="deny", stream=False,
                       system_extra="You are a sub-agent. Do only this task and return concise findings."):
-            if ev["type"] in ("final", "error"):
+            if ev["type"] in ("final", "error", "rate_limit"):
                 out = ev["text"]
         return out
 
@@ -333,6 +409,14 @@ def _complete(url: str, headers: dict, body: dict, stream: bool):
     except requests.RequestException as e:
         raise ApiError(f"Could not reach {url}: {e}") from e
     with r:
+        if r.status_code == 429:
+            raise _rate_limit(r, body.get("model", ""))
+        if r.status_code in (500, 502, 503, 504, 529):  # overloaded / temporary — retry like a short limit
+            busy = RateLimitError(f"{body.get('model', 'The model')} is temporarily unavailable (HTTP {r.status_code}): "
+                                  f"{r.text[:300]}", _duration(r.headers.get("retry-after", "")), False,
+                                  body.get("model", ""))
+            busy.busy = True
+            raise busy
         if r.status_code >= 400:
             raise ApiError(f"HTTP {r.status_code} from {url}:\n{r.text[:1500]}")
         if "event-stream" not in r.headers.get("content-type", ""):
@@ -360,10 +444,17 @@ def _complete(url: str, headers: dict, body: dict, stream: bool):
                 content += delta["content"]
                 yield {"type": "delta", "text": delta["content"]}
             for tc in delta.get("tool_calls") or []:
-                slot = calls.setdefault(tc.get("index", 0),
-                                        {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
+                idx = tc.get("index")
+                if idx is None:  # Gemini: no index — a new id means a new call, no id continues the last one
+                    if tc.get("id"):
+                        idx = next((k for k, c in calls.items() if c["id"] == tc["id"]), len(calls))
+                    else:
+                        idx = max(calls, default=0)
+                slot = calls.setdefault(idx, {"id": "", "type": "function", "function": {"name": "", "arguments": ""}})
                 if tc.get("id"):
                     slot["id"] = tc["id"]
+                if tc.get("extra_content"):  # Gemini 3 thought signatures: must be sent back unchanged
+                    slot["extra_content"] = tc["extra_content"]
                 f = tc.get("function") or {}
                 if f.get("name") and not slot["function"]["name"]:
                     slot["function"]["name"] = f["name"]
@@ -417,6 +508,7 @@ def run(settings: dict, messages: list[dict], *, space: dict | None = None, conv
     tools = collect_tools(settings, depth)
     decisions = decisions or {}
     rounds, max_rounds = 0, settings["agent"].get("max_tool_rounds", 30)
+    tried: set[str] = {base.get("model", "")}
 
     while True:
         # 1) execute pending tool calls (asking for approval where needed)
@@ -461,20 +553,60 @@ def run(settings: dict, messages: list[dict], *, space: dict | None = None, conv
             return
         rounds += 1
 
-        # 2) ask the model
-        body = {**base, "messages": [{"role": "system", "content": system_prompt(settings, space, system_extra)}]
+        # 2) ask the model (short rate limits: wait and retry; long ones: fall back to another model)
+        rest = {"messages": [{"role": "system", "content": system_prompt(settings, space, system_extra)}]
                 + [{k: v for k, v in m.items() if k in API_KEYS} for m in messages if not m.get("error")]}
         if tools:
-            body["tools"] = [t.spec for t in tools.values()]
-        try:
-            msg = yield from _complete(url, headers, body, stream)
-        except ApiError as e:
-            yield {"type": "error", "text": str(e)}
-            return
+            rest["tools"] = [t.spec for t in tools.values()]
+        msg, retries = None, 0
+        while msg is None:
+            try:
+                msg = yield from _complete(url, headers, {**base, **rest}, stream)
+            except RateLimitError as e:
+                if not e.daily and retries < 3 and (e.wait is None or e.wait <= 90):
+                    pause = (e.wait if e.wait is not None else (5, 15, 30)[retries]) + 1
+                    retries += 1
+                    what = "Model busy" if getattr(e, "busy", False) else "Rate limited"
+                    yield {"type": "status", "text": f"{what} — retrying in {int(pause)}s…"}
+                    time.sleep(pause)
+                    continue
+                alt = _fallback(settings, base.get("model", ""), url, tried, e)
+                if alt:
+                    url, headers, base, label = alt
+                    retries = 0
+                    yield {"type": "status", "text": f"{e.model or 'The model'} hit its limit — switched to {label}."}
+                    store.log("model", "fallback", f"{e.model} → {label}", "done", conv_id)
+                    continue
+                if e.no_quota or getattr(e, "busy", False):
+                    yield {"type": "error", "text": str(e)}
+                    return
+                store.log("model", "rate limited", str(e)[:300], "waiting", conv_id)
+                yield {"type": "rate_limit", "text": str(e), "until": e.until, "wait": e.wait}
+                return
+            except ApiError as e:
+                yield {"type": "error", "text": str(e)}
+                return
         messages.append(msg)
         if not msg.get("tool_calls"):
             yield {"type": "final", "text": msg.get("content") or ""}
             return
+
+
+def _fallback(settings: dict, model: str, url: str, tried: set, err: RateLimitError):
+    """Next configured model to use while `model` is rate limited, or None."""
+    if settings["backend"] != "direct":
+        return None
+    same_free_pool = err.daily and model.endswith(":free")  # e.g. OpenRouter's daily limit covers every :free model
+    for m in settings["models"]:
+        if m["model"] in tried:
+            continue
+        m_url = m["base_url"].rstrip("/") + "/chat/completions"
+        if same_free_pool and m["model"].endswith(":free") and m_url == url:
+            continue
+        tried.add(m["model"])
+        u, h, b = _endpoint({**settings, "active_model_id": m["id"]})
+        return u, h, b, f"{m['name']} · {m['model']}"
+    return None
 
 
 # ------------------------------------------------------------ helpers for the UI
@@ -489,6 +621,30 @@ def test_connection(settings: dict) -> str:
     except StopIteration as stop:
         msg = stop.value
     return (msg or {}).get("content", "")
+
+
+def list_models(base_url: str, api_key: str = "") -> list[str]:
+    """Model ids the provider offers for this key (OpenAI-compatible GET /models)."""
+    headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
+    try:
+        r = requests.get(base_url.rstrip("/") + "/models", headers=headers, timeout=20)
+    except requests.RequestException as e:
+        raise ApiError(f"Could not reach {base_url}: {e}") from e
+    if r.status_code >= 400 and "generativelanguage.googleapis.com" in base_url and api_key:
+        # Gemini: fall back to the native list, keeping models that can chat (generateContent)
+        g = requests.get("https://generativelanguage.googleapis.com/v1beta/models",
+                         params={"key": api_key, "pageSize": 1000}, timeout=20)
+        if g.status_code < 400:
+            return sorted(m["name"].removeprefix("models/") for m in g.json().get("models", [])
+                          if "generateContent" in m.get("supportedGenerationMethods", [])
+                          and not re.search(r"embed|tts|image|aqa", m["name"], re.I))
+        r = g
+    if r.status_code >= 400:
+        raise ApiError(f"HTTP {r.status_code}: {r.text[:300]}")
+    ids = [str(m.get("id", "")).removeprefix("models/") for m in r.json().get("data", [])]
+    skip = re.compile(r"embed|tts|whisper|imagen|veo|dall-e|moderation|aqa|audio|image|transcribe|live|translate|"
+                      r"computer-use|deep-research|antigravity|customtools", re.I)
+    return sorted({i for i in ids if i and not skip.search(i)})
 
 
 def quick(settings: dict, prompt: str) -> str:

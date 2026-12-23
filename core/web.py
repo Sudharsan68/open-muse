@@ -278,6 +278,13 @@ class _Browser:
                         ctx.close()
                         fut.set_result(True)
                         return
+                    if getattr(fn, "peek", False):  # look at a tab without creating or reordering it
+                        pg = pages.get(tab)
+                        try:
+                            fut.set_result(fn(pg) if pg is not None and not pg.is_closed() else None)
+                        except Exception as e:
+                            fut.set_exception(e)
+                        continue
                     page = pages.pop(tab, None)
                     if page is None or page.is_closed():
                         page = first if tab == "main" and not first.is_closed() else ctx.new_page()
@@ -311,6 +318,7 @@ _browser: _Browser | None = None
 _browser_lock = threading.Lock()
 
 
+WINDOW_STATE: dict[str, str] = {}  # UI status of 'Take control' per chat
 _force_visible = False  # set by browser_handoff / "Watch live": keep the window on screen for this app run
 
 
@@ -372,6 +380,48 @@ def _result(page) -> dict:
     except Exception:
         shot = ""
     return {"text": text, "screenshot": shot, "url": page.url, "title": page.title()}
+
+
+def _peek(page):
+    return {"jpeg": page.screenshot(type="jpeg", quality=55, timeout=4000), "url": page.url, "title": page.title()}
+
+
+_peek.peek = True
+
+
+def peek(tab: str) -> dict | None:
+    """Live look at a task's tab for the in-chat viewer. Never starts a browser or opens a tab."""
+    b = _browser
+    if not b or not b.thread.is_alive():
+        return None
+    try:
+        return b.call(_peek, timeout=3, tab=tab)
+    except Exception:  # busy with a slow step (page load) — the viewer keeps the last frame
+        return None
+
+
+def _front(page):
+    page.bring_to_front()
+    return page.url
+
+
+def show_window(tab: str, url: str = "") -> str:
+    """Put the agent's browser on the user's screen at this task's page (to log in or take over).
+    Switching a hidden browser to a visible one restarts it; the page is reopened at the same address."""
+    global _force_visible
+    cur = ""
+    if _browser and _browser.thread.is_alive():
+        try:
+            cur = _browser.call(lambda p: p.url, timeout=20, tab=tab)
+        except Exception:
+            pass
+    target = url or (cur if cur and cur != "about:blank" else "")
+    was_visible = bool(_browser and _browser.visible and _browser.thread.is_alive())
+    _force_visible = True
+    b = browser(True)
+    if target and (not was_visible or not cur or cur == "about:blank"):
+        b.call(_open, target, tab=tab)
+    return b.call(_front, tab=tab, timeout=20)
 
 
 def preview(visible: bool, ref, tab: str | None = None) -> str:

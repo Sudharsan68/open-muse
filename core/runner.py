@@ -5,6 +5,7 @@ happens, and the Inbox gets a note when the job is done, fails, or needs your ap
 """
 from __future__ import annotations
 
+import datetime as dt
 import threading
 import time
 
@@ -16,7 +17,11 @@ class Run:
     def __init__(self, conv: dict, decisions: dict | None):
         self.conv = conv                    # the live session dict; the agent appends to conv["messages"]
         self.decisions = decisions or {}
-        self.status = "running"             # running | approval | done | error | stopped
+        self.status = "running"             # running | waiting | approval | done | error | stopped
+        self.note = ""                      # short status line, e.g. "Rate limited — retrying in 20s…"
+        self.until: float | None = None     # waiting: when the model's limit resets
+        self.limit_text = ""
+        self._wake = threading.Event()
         self.buf = ""                       # reply text streaming in right now
         self.error = ""
         self.final = ""
@@ -28,10 +33,32 @@ class Run:
 
     @property
     def active(self) -> bool:
-        return self.status == "running"
+        return self.status in ("running", "waiting")
 
     def stop(self):
         self._stop.set()
+        self._wake.set()
+
+    def resume_now(self):
+        """Skip the wait for a rate-limit reset (e.g. after adding a model or credits)."""
+        self._wake.set()
+
+    def _wait_for_reset(self, title: str) -> bool:
+        """Sleep until the limit resets (or the user says resume / stop). True = keep going."""
+        self.status, self._wake = "waiting", threading.Event()
+        at = dt.datetime.fromtimestamp(self.until or time.time() + 60)
+        store.notify(f"{title} — paused until {at:%H:%M}",
+                     f"The model hit its limit. I'll continue automatically at {at:%H:%M}"
+                     f"{'' if at.date() == dt.date.today() else f' on {at:%a %d %b}'}. To continue sooner, add "
+                     "another model in Settings → Models and press Resume now.", self.conv["id"], "info")
+        while not self._stop.is_set() and time.time() < (self.until or 0) + 5:
+            if self._wake.wait(timeout=1.0):
+                break
+        if self._stop.is_set():
+            self.status = "stopped"
+            return False
+        self.status, self.until, self.note = "running", None, ""
+        return True
 
     def _save(self):
         try:
@@ -44,34 +71,51 @@ class Run:
         settings = load_settings()
         space = store.get_space(self.conv.get("space_id"))
         title = self.conv.get("title") or "Task"
-        gen = agent.run(settings, self.conv["messages"], space=space, conv_id=self.conv["id"],
-                        decisions=self.decisions)
         try:
-            for ev in gen:
-                if self._stop.is_set():
-                    gen.close()
-                    self.status = "stopped"
-                    break
-                t = ev["type"]
-                if t == "delta":
-                    self.buf += ev["text"]
-                elif t == "tool_call":
-                    self.buf = ""
-                    self.steps += 1
-                    self._save()
-                elif t == "tool_result":
-                    self._save()
-                elif t == "approval":
-                    self.status = "approval"
-                    store.notify(f"{title} — needs your approval",
-                                 f"{ev['name'].replace('_', ' ')} is waiting for you. Open the chat to see "
-                                 "exactly what will happen and allow or decline.", self.conv["id"], "approval")
-                elif t == "final":
-                    self.final, self.status = ev["text"], "done"
-                elif t == "error":
-                    self.error, self.status = ev["text"], "error"
+            while self._attempt(settings, space, title):
+                settings = load_settings()  # pick up a model added while we waited
         except Exception as e:  # never die silently: surface it in the chat and the Inbox
             self.error, self.status = f"{type(e).__name__}: {e}", "error"
+        self._finish(settings, title)
+
+    def _attempt(self, settings, space, title) -> bool:
+        """One pass of the agent. True = paused by a rate limit and resumed: run again."""
+        gen = agent.run(settings, self.conv["messages"], space=space, conv_id=self.conv["id"],
+                        decisions=self.decisions)
+        self.decisions = {}
+        limited = False
+        for ev in gen:
+            if self._stop.is_set():
+                gen.close()
+                self.status = "stopped"
+                break
+            t = ev["type"]
+            if t == "delta":
+                self.buf += ev["text"]
+            elif t == "status":
+                self.note = ev["text"]
+            elif t == "rate_limit":
+                self.until, self.limit_text, self.note = ev["until"], ev["text"], ""
+                limited = True
+            elif t == "tool_call":
+                self.buf, self.note = "", ""
+                self.steps += 1
+                self._save()
+            elif t == "tool_result":
+                self._save()
+            elif t == "approval":
+                self.status = "approval"
+                store.notify(f"{title} — needs your approval",
+                             f"{ev['name'].replace('_', ' ')} is waiting for you. Open the chat to see "
+                             "exactly what will happen and allow or decline.", self.conv["id"], "approval")
+            elif t == "final":
+                self.final, self.status = ev["text"], "done"
+            elif t == "error":
+                self.error, self.status = ev["text"], "error"
+        self._save()
+        return limited and self.status == "running" and self._wait_for_reset(title)
+
+    def _finish(self, settings, title):
         if self.status == "running":
             self.status = "done"
         self.buf = ""

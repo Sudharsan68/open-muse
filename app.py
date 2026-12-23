@@ -8,6 +8,7 @@ import datetime as dt
 import html
 import json
 import re
+import threading
 import time
 
 import pandas as pd
@@ -18,7 +19,7 @@ import subprocess
 from pathlib import Path
 
 from core import agent, db, knowledge, runner, scheduler, store, trackers, web, workspace
-from core.config import (DEFAULT_JOB_RULES, PROFILE_FIELDS, PROVIDER_PRESETS, active_model, load_settings, new_id,
+from core.config import (DEFAULT_JOB_RULES, PROFILE_FIELDS, PROVIDER_HINTS, PROVIDER_PRESETS, active_model, load_settings, new_id,
                          save_settings)
 from core.connectors import REGISTRY
 
@@ -131,6 +132,17 @@ h1, h2, h3, .serif {{ font-family: 'Source Serif 4', Georgia, serif !important; 
 .chip {{ display: inline-block; background: {P['card']}; border: 1px solid {P['line']}; border-radius: 8px; padding: .2rem .55rem; margin: 0 .3rem .3rem 0; font-size: .8rem; color: {P['muted']}; }}
 .tool-line {{ color: {P['muted']}; font-size: .85rem; border-left: 2px solid {P['line']}; padding: .1rem .7rem; margin: .35rem 0; }}
 .thinking {{ color: {P['muted']}; font-size: .95rem; padding: .3rem 0; }}
+[class*="st-key-watchpanel"] {{ position: fixed; right: 22px; bottom: 96px; width: 440px; z-index: 999990;
+  background: {P['card']}; border: 1px solid {P['line']}; border-radius: 14px; padding: 10px 12px 6px;
+  box-shadow: 0 12px 40px rgba(0,0,0,.28); gap: .45rem; }}
+.st-key-watchpanel_big {{ width: min(62vw, 980px) !important; }}
+[class*="st-key-watchpanel"] img {{ border-radius: 8px; border: 1px solid {P['line']}; }}
+[class*="st-key-watchpanel"] [data-testid="stImage"], [class*="st-key-watchpanel"] [data-testid="stImageContainer"] {{ margin-top: 8px; }}
+.wp-head {{ font-size: .85rem; line-height: 1.5; padding: 2px 2px 4px; color: {P['muted']}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+[class*="st-key-watchpanel"] [data-testid="stMarkdownContainer"] p {{ margin: 0; }}
+.livedot {{ display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #e5484d; margin-right: 6px;
+  animation: pulse 1.4s ease-in-out infinite; }}
+@keyframes pulse {{ 0%, 100% {{ opacity: 1; }} 50% {{ opacity: .3; }} }}
 .plan {{ border: 1px solid {P['line']}; border-radius: 12px; padding: .7rem .9rem; margin: .4rem 0 .8rem; }}
 .plan .phead {{ font-weight: 600; font-size: .9rem; margin-bottom: .35rem; }}
 .plan .pstep {{ font-size: .92rem; padding: .12rem 0; color: {P['muted']}; }}
@@ -219,12 +231,12 @@ with st.sidebar:
         st.button(label, icon=icon, key=f"nav_{key}", on_click=go, args=(key,), type="tertiary", width="stretch")
     recent = store.list_conversations(limit=40)
     busy = {r.conv["id"]: r.status for r in [runner.get(c["id"]) for c in recent] if r}
-    mark = lambda c: {"running": "✻ ", "approval": "✋ "}.get(busy.get(c["id"]), "") + (c["title"] or "Untitled")  # noqa: E731
+    mark = lambda c: {"running": "✻ ", "waiting": "⏸ ", "approval": "✋ "}.get(busy.get(c["id"]), "") + (c["title"] or "Untitled")  # noqa: E731
     live = runner.active()
     if live:
         st.markdown(f'<div class="side-label">Working now · {len(live)}</div>', unsafe_allow_html=True)
         for r in live:
-            st.button("✻ " + (r.conv.get("title") or "Task"), key=f"run_{r.conv['id']}", on_click=open_conv,
+            st.button(("⏸ " if r.status == "waiting" else "✻ ") + (r.conv.get("title") or "Task"), key=f"run_{r.conv['id']}", on_click=open_conv,
                       args=(r.conv["id"],), type="tertiary", width="stretch")
     starred = [c for c in recent if c.get("pinned")]
     if starred:
@@ -303,17 +315,76 @@ def is_browser_step(name: str, res: dict | None) -> bool:
     return name in BROWSER_TOOLS or bool(res and res.get("screenshot"))
 
 
-def take_over(url: str):
-    """Show the agent's browser window on this computer at the current page (to watch or log in)."""
+CONTROL = web.WINDOW_STATE  # chat id → opening | open | error: … (survives reruns; written by a helper thread)
+
+
+def take_control(cid: str, url: str = ""):
+    """Open the agent's browser as a real window on this computer (log in, solve a captcha, take over)."""
     S["agent"]["browser_visible"] = True
     persist()
-    web._force_visible = True
-    try:
-        b = web.browser(True)
-        if url:
-            b.call(web._open, url, tab=ss.conv["id"])
-    except Exception as e:
-        ss.run_error = (ss.conv["id"], f"Couldn't open the browser window: {e}")
+    CONTROL[cid] = "opening"
+
+    def work():
+        try:
+            web.show_window(cid, url)
+            CONTROL[cid] = "open"
+        except Exception as e:
+            CONTROL[cid] = f"error: {e}"
+
+    threading.Thread(target=work, daemon=True).start()
+
+
+def last_shot(msgs: list) -> tuple[str, str]:
+    for m in reversed(msgs):
+        if m.get("role") == "tool" and m.get("screenshot") and Path(m["screenshot"]).exists():
+            return m["screenshot"], m.get("url", "")
+    return "", ""
+
+
+@st.fragment(run_every=1.0)
+def watch_panel(cid: str):
+    """Picture-in-picture live view of the agent's browser tab, refreshed every second."""
+    if ss.get("watch") != cid:
+        return
+    big = ss.get("watch_big", False)
+    with st.container(key="watchpanel_big" if big else "watchpanel"):
+        frame = web.peek(cid)
+        if frame:
+            ss[f"frame_{cid}"] = frame
+        frame = frame or ss.get(f"frame_{cid}")
+        run = runner.get(cid)
+        live = bool(run and run.active)
+        if frame:
+            dot = '<span class="livedot"></span>Live' if live else "Agent's browser · idle"
+            st.markdown(f'<div class="wp-head">{dot} · {html.escape(_short_url(frame["url"]))}</div>',
+                        unsafe_allow_html=True)
+            st.image(frame["jpeg"], width="stretch")
+        else:
+            shot, url = last_shot((run.conv if run else ss.conv)["messages"])
+            st.markdown('<div class="wp-head">Last snapshot · the browser isn\'t open right now</div>',
+                        unsafe_allow_html=True)
+            if shot:
+                st.image(shot, width="stretch")
+            else:
+                st.caption("Nothing to show yet — the view appears once the agent opens a page.")
+        state = CONTROL.get(cid, "")
+        if state == "opening":
+            st.caption("✻ Opening the browser window on your screen…")
+        elif state == "open":
+            st.caption("The browser window is open on your screen (check the taskbar). Log in or take over there, "
+                       "then tell the agent “done”.")
+        elif state.startswith("error"):
+            st.caption(f"Couldn't open the window — {state[7:][:200]}")
+        c1, c2, c3 = st.columns([1.5, 1, 1])
+        if c1.button("Take control", icon=":material/open_in_new:", key=f"wp_ctl_{cid}", width="stretch",
+                     help="Open this page in a real window on your screen — to log in or click yourself"):
+            take_control(cid, (frame or {}).get("url", ""))
+        if c2.button("Smaller" if big else "Bigger", key=f"wp_size_{cid}", width="stretch",
+                     icon=":material/close_fullscreen:" if big else ":material/open_in_full:"):
+            ss.watch_big = not big
+        if c3.button("Close", key=f"wp_close_{cid}", icon=":material/close:", width="stretch"):
+            ss.watch = None
+            st.rerun()
 
 
 def browser_card(steps: list, state: str, key: str):
@@ -330,14 +401,18 @@ def browser_card(steps: list, state: str, key: str):
         if shot and Path(shot).exists():
             st.image(shot, width="stretch")
         if state == "live":
-            st.button("Watch live", icon=":material/visibility:", key=f"tk_{key}", on_click=take_over, args=(url,),
-                      help="Show the agent's browser window on this computer while it works")
+            if st.button("Watch live", icon=":material/visibility:", key=f"tk_{key}",
+                         help="Watch the agent's browser right here, live"):
+                ss.watch = ss.conv["id"]
+                st.rerun()
             return
         c1, c2 = st.columns(2)
         if url:
             c1.link_button("Open page", url, icon=":material/open_in_new:", width="stretch")
-        c2.button("Watch live", icon=":material/visibility:", key=f"tk_{key}", on_click=take_over, args=(url,),
-                  width="stretch", help="Show the agent's browser window on this computer (log in, take over)")
+        if c2.button("Watch live", icon=":material/visibility:", key=f"tk_{key}", width="stretch",
+                     help="Watch the agent's browser right here, live"):
+            ss.watch = ss.conv["id"]
+            st.rerun()
         if len(steps) > 1:
             with st.expander(f"{len(steps)} steps"):
                 for i, (_, _, r, label) in enumerate(steps, 1):
@@ -455,6 +530,29 @@ def _elapsed(sec: float) -> str:
     return f"{sec // 60}m {sec % 60:02d}s" if sec >= 60 else f"{sec}s"
 
 
+def paused_card(r):
+    """A run waiting for the model's rate limit to reset — it resumes by itself."""
+    at = dt.datetime.fromtimestamp(r.until or time.time())
+    left = max(0, int((r.until or 0) - time.time()))
+    day = "" if at.date() == dt.date.today() else f" {at:%a %d %b}"
+    with st.container(key="paused", border=True):
+        st.markdown(f"**⏸ Paused — model limit reached**  \n"
+                    f"<span class='card-muted'>I'll continue automatically at **{at:%H:%M}{day}** "
+                    f"(in {_elapsed(left) if left < 3600 else f'{left // 3600}h {left % 3600 // 60:02d}m'}). "
+                    "Your progress is saved — you can close this page.</span>", unsafe_allow_html=True)
+        with st.expander("Details"):
+            st.caption(r.limit_text[:1200])
+        c1, c2, c3, _ = st.columns([1.3, 1.3, 1, 1.4])
+        if c1.button("Resume now", icon=":material/play_arrow:", key=f"rs_{r.conv['id']}", width="stretch",
+                     help="Try again now — e.g. after adding another model or credits"):
+            r.resume_now()
+        if c2.button("Add a model", icon=":material/add:", key=f"am_{r.conv['id']}", width="stretch"):
+            go("settings")
+            st.rerun()
+        if c3.button("Stop", icon=":material/stop_circle:", key=f"sp_{r.conv['id']}", width="stretch"):
+            r.stop()
+
+
 @st.fragment(run_every=1.0)
 def live_view(cid: str):
     """Watch a background run: redraws every second from the run's own copy of the chat."""
@@ -462,10 +560,14 @@ def live_view(cid: str):
     if not r or not r.active:
         st.rerun()  # finished (or stopped) → redraw the whole page once
     render_messages(r.conv, list(r.conv["messages"]), running=True)
+    if r.status == "waiting":
+        paused_card(r)
+        return
     if r.buf:
         st.markdown(r.buf + " ▌")
     else:
-        st.markdown('<div class="thinking"><span class="spark">✻</span>Working…</div>', unsafe_allow_html=True)
+        note = html.escape(r.note) if r.note else "Working…"
+        st.markdown(f'<div class="thinking"><span class="spark">✻</span>{note}</div>', unsafe_allow_html=True)
     c1, c2 = st.columns([6, 1], vertical_alignment="center")
     c1.caption(f"Running in the background · {r.steps} steps · {_elapsed(time.time() - r.started)} — you can "
                "leave this page; the Inbox tells you when it's done or needs you.")
@@ -575,6 +677,8 @@ def page_chat():
             new_chat()
             st.rerun()
 
+    if ss.get("watch") == conv["id"]:
+        watch_panel(conv["id"])
     if running:
         live_view(conv["id"])
         st.chat_input("Working in the background…", key="reply", disabled=True, **CHAT_KW)
@@ -1131,22 +1235,42 @@ def page_settings():
                 S["fast_model_id"] = fast
                 persist()
         st.markdown("#### Add a model")
-        preset = st.selectbox("Provider", list(PROVIDER_PRESETS))
-        with st.form("add_model", clear_on_submit=True):
-            base = st.text_input("Base URL (OpenAI-compatible)", PROVIDER_PRESETS[preset], key=f"base_{preset}")
-            key = st.text_input("API key", type="password", help="Leave empty for local Ollama / LM Studio")
-            model_id = st.text_input("Model ID", placeholder="gpt-5.4 · claude-sonnet-5-5 · llama3.1")
-            name = st.text_input("Display name", placeholder=preset)
-            if st.form_submit_button("Add model", type="primary"):
-                if base and model_id:
-                    m = {"id": new_id(), "name": name or preset, "base_url": base, "api_key": key,
-                         "model": model_id, "temperature": 0.7}
-                    S["models"].append(m)
-                    S["active_model_id"] = S["active_model_id"] or m["id"]
-                    persist()
-                    st.rerun()
-                else:
-                    st.error("Base URL and Model ID are required.")
+        preset = st.selectbox("Provider", list(PROVIDER_PRESETS), key="am_provider")
+        key_url, example = PROVIDER_HINTS.get(preset, ("", ""))
+        if key_url:
+            st.caption(f"Get an API key: [{key_url.split('//')[1].split('/')[0]}]({key_url})"
+                       + (" — free tier available" if preset in ("Google Gemini", "Groq", "OpenRouter") else ""))
+        base = st.text_input("Base URL (OpenAI-compatible)", PROVIDER_PRESETS[preset], key=f"am_base_{preset}")
+        key = st.text_input("API key", type="password", key=f"am_key_{preset}",
+                            help="Leave empty for local Ollama / LM Studio")
+        found = ss.get(f"am_models_{preset}") or []
+        c1, c2 = st.columns([3, 1], vertical_alignment="bottom")
+        if found:
+            model_id = c1.selectbox("Model", found, key=f"am_pick_{preset}",
+                                    index=found.index(example) if example in found else 0)
+        else:
+            model_id = c1.text_input("Model ID", example, key=f"am_mid_{preset}", placeholder="model name")
+        if c2.button("Load models", icon=":material/refresh:", width="stretch",
+                     help="Ask the provider which models your key can use"):
+            try:
+                ss[f"am_models_{preset}"] = agent.list_models(base, key)
+                st.rerun()
+            except Exception as e:
+                st.error(f"Couldn't list models: {e}")
+        name = st.text_input("Display name", placeholder=preset, key=f"am_name_{preset}")
+        if st.button("Add model", type="primary"):
+            if base and model_id:
+                m = {"id": new_id(), "name": name or preset, "base_url": base.strip(), "api_key": key.strip(),
+                     "model": model_id.strip(), "temperature": 0.7}
+                S["models"].append(m)
+                S["active_model_id"] = S["active_model_id"] or m["id"]
+                persist()
+                for k in [k for k in ss if str(k).startswith(("am_key_", "am_mid_", "am_name_", "am_models_"))]:
+                    del ss[k]
+                st.toast(f"Added {m['name']} · {m['model']}")
+                st.rerun()
+            else:
+                st.error("Base URL and Model ID are required.")
         st.markdown("#### Voice")
         S["voice"]["transcription_model"] = st.text_input(
             "Transcription model (for the 🎤 button, uses the active model's provider)",

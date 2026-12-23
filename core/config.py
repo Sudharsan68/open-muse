@@ -74,10 +74,24 @@ PROVIDER_PRESETS = {
     "OpenAI": "https://api.openai.com/v1",
     "Anthropic (OpenAI-compatible)": "https://api.anthropic.com/v1",
     "OpenRouter": "https://openrouter.ai/api/v1",
+    "Google Gemini": "https://generativelanguage.googleapis.com/v1beta/openai",
     "Groq": "https://api.groq.com/openai/v1",
     "Ollama (local)": "http://localhost:11434/v1",
     "LM Studio (local)": "http://localhost:1234/v1",
     "Custom": "",
+}
+
+
+# where to get a key + an example model id, shown under the provider picker
+PROVIDER_HINTS = {
+    "OpenAI": ("https://platform.openai.com/api-keys", "gpt-4.1-mini"),
+    "Anthropic (OpenAI-compatible)": ("https://console.anthropic.com/settings/keys", "claude-sonnet-5-5"),
+    "OpenRouter": ("https://openrouter.ai/settings/keys", "google/gemini-2.5-flash"),
+    "Google Gemini": ("https://aistudio.google.com/apikey", "gemini-2.5-flash"),
+    "Groq": ("https://console.groq.com/keys", "llama-3.3-70b-versatile"),
+    "Ollama (local)": ("", "llama3.1"),
+    "LM Studio (local)": ("", "local-model"),
+    "Custom": ("", ""),
 }
 
 

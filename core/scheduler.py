@@ -60,8 +60,8 @@ def run_task(task: dict) -> str:
             if ev["type"] == "approval":
                 outcome = "approval"
                 break
-            if ev["type"] in ("final", "error"):
-                final, outcome = ev["text"], ev["type"]
+            if ev["type"] in ("final", "error", "rate_limit"):
+                final, outcome = ev["text"], "error" if ev["type"] == "rate_limit" else ev["type"]
 
         task = next((t for t in list_tasks() if t["id"] == task["id"]), task)
         task["last_run"] = store.now()
