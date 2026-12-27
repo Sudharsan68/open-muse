@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import datetime as dt
 import json
+import threading
 
 from . import db
 from .config import new_id
@@ -19,18 +20,34 @@ def new_conversation(space_id: str | None = None, title: str = "New chat", task_
             "archived": False, "created": now(), "updated": now(), "messages": [], "_saved": 0}
 
 
+_deleted: set[str] = set()  # chats deleted in this app run (see save_conversation)
+_save_locks: dict[str, threading.Lock] = {}
+_save_locks_guard = threading.Lock()
+
+
+def _save_lock(cid: str) -> threading.Lock:
+    with _save_locks_guard:
+        return _save_locks.setdefault(cid, threading.Lock())
+
+
 def save_conversation(conv: dict) -> None:
-    """Upsert the session and append any messages not yet stored (messages are append-only)."""
-    with db.transaction() as c:
+    """Upsert the session and store new messages. Saves of one chat (its background run and the UI) take turns.
+    The last stored message is rewritten too, because a run can update it in place (e.g. a click it marked
+    consequential). Archive and star state are changed only by their own actions, never by a save."""
+    if conv["id"] in _deleted:  # a run still finishing must not bring a deleted chat back
+        return
+    with _save_lock(conv["id"]), db.transaction() as c:
         c.execute("""INSERT INTO sessions (id,title,space_id,task_id,pinned,archived,created,updated)
                      VALUES (%s,%s,%s,%s,%s,%s,%s,now())
                      ON CONFLICT (id) DO UPDATE SET title=EXCLUDED.title, space_id=EXCLUDED.space_id,
-                       archived=FALSE, updated=now()""",
+                       updated=now()""",
                   (conv["id"], conv.get("title") or "New chat", conv.get("space_id"), conv.get("task_id"),
                    conv.get("pinned", False), conv.get("archived", False), conv.get("created") or now()))
         stored = c.execute("SELECT count(*) AS n FROM messages WHERE session_id=%s", (conv["id"],)).fetchone()["n"]
-        for i, m in enumerate(conv["messages"][stored:], start=stored):
-            c.execute("INSERT INTO messages (session_id,seq,data) VALUES (%s,%s,%s)", (conv["id"], i, db.J(m)))
+        start = max(0, stored - 1)
+        for i, m in enumerate(list(conv["messages"][start:]), start=start):
+            c.execute("INSERT INTO messages (session_id,seq,data) VALUES (%s,%s,%s) "
+                      "ON CONFLICT (session_id,seq) DO UPDATE SET data=EXCLUDED.data", (conv["id"], i, db.J(m)))
     conv["_saved"] = len(conv["messages"])
     conv["updated"] = now()
 
@@ -51,12 +68,23 @@ def update_session(cid: str, **fields) -> None:
         db.run(f"UPDATE sessions SET {sets} WHERE id=%s", (*allowed.values(), cid))
 
 
-def delete_conversation(cid: str) -> None:
-    db.run("DELETE FROM sessions WHERE id=%s", (cid,))
-
-
 def delete_sessions(ids: list[str]) -> int:
-    return db.run("DELETE FROM sessions WHERE id = ANY(%s)", (list(ids),)) if ids else 0
+    """Delete chats with their messages and Inbox notes. Marked deleted first and waits for any save in flight,
+    so a background run that is still finishing can't recreate them. Returns the number of chats deleted."""
+    ids = list(ids)
+    if not ids:
+        return 0
+    _deleted.update(ids)
+    for cid in ids:
+        with _save_lock(cid):
+            pass
+    with db.transaction() as c:
+        c.execute("DELETE FROM inbox WHERE conv_id = ANY(%s)", (ids,))
+        return c.execute("DELETE FROM sessions WHERE id = ANY(%s)", (ids,)).rowcount
+
+
+def delete_conversation(cid: str) -> None:
+    delete_sessions([cid])
 
 
 def set_archived(ids: list[str], archived: bool) -> int:
@@ -98,6 +126,8 @@ def export_markdown(cid: str) -> str:
         return ""
     out = [f"# {c['title']}", f"_{c['created']}_", ""]
     for m in c["messages"]:
+        if m.get("nudge"):
+            continue
         if m["role"] == "user":
             out += ["**You:**", m.get("display", m["content"]), ""]
         elif m["role"] == "assistant" and m.get("content"):
