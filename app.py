@@ -157,14 +157,7 @@ h1, h2, h3, .serif {{ font-family: 'Source Serif 4', Georgia, serif !important; 
 .chip {{ display: inline-block; background: {P['card']}; border: 1px solid {P['line']}; border-radius: 8px; padding: .2rem .55rem; margin: 0 .3rem .3rem 0; font-size: .8rem; color: {P['muted']}; }}
 .tool-line {{ color: {P['muted']}; font-size: .85rem; border-left: 2px solid {P['line']}; padding: .1rem .7rem; margin: .35rem 0; }}
 .thinking {{ color: {P['muted']}; font-size: .95rem; padding: .3rem 0; }}
-[class*="st-key-watchpanel"] {{ position: fixed; right: 22px; bottom: 96px; width: 440px; z-index: 999990;
-  background: {P['card']}; border: 1px solid {P['line']}; border-radius: 14px; padding: 10px 12px 6px;
-  box-shadow: 0 12px 40px rgba(0,0,0,.28); gap: .45rem; }}
-.st-key-watchpanel_big {{ width: min(62vw, 980px) !important; }}
-[class*="st-key-watchpanel"] img {{ border-radius: 8px; border: 1px solid {P['line']}; }}
-[class*="st-key-watchpanel"] [data-testid="stImage"], [class*="st-key-watchpanel"] [data-testid="stImageContainer"] {{ margin-top: 8px; }}
 .wp-head {{ font-size: .85rem; line-height: 1.5; padding: 2px 2px 4px; color: {P['muted']}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-[class*="st-key-watchpanel"] [data-testid="stMarkdownContainer"] p {{ margin: 0; }}
 .livedot {{ display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #e5484d; margin-right: 6px;
   animation: pulse 1.4s ease-in-out infinite; }}
 @keyframes pulse {{ 0%, 100% {{ opacity: 1; }} 50% {{ opacity: .3; }} }}
@@ -192,7 +185,7 @@ h1, h2, h3, .serif {{ font-family: 'Source Serif 4', Georgia, serif !important; 
 .bhead {{ display: flex; align-items: center; gap: .8rem; }}
 .bicon {{ width: 2.6rem; height: 2.6rem; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 1.15rem; flex: none; }}
 .bicon.done {{ background: #1f3d2a; color: #5fd38a; }} .bicon.live {{ background: {P['clay']}33; color: {P['clay']}; }}
-.bicon.wait {{ background: #4a3a1a; color: #f0b54a; }}
+.bicon.wait {{ background: #4a3a1a; color: #f0b54a; }} .bicon.error {{ background: #4a1f22; color: #f2777a; font-weight: 700; }}
 .bicon.live span {{ display: inline-block; animation: spin 2.4s linear infinite; }}
 .btitle {{ font-weight: 600; color: {P['ink']}; line-height: 1.2; }}
 .bsub {{ color: {P['muted']}; font-size: .88rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 36rem; }}
@@ -359,86 +352,54 @@ def take_control(cid: str, url: str = ""):
     threading.Thread(target=work, daemon=True).start()
 
 
-def last_shot(msgs: list) -> tuple[str, str]:
-    for m in reversed(msgs):
-        if m.get("role") == "tool" and m.get("screenshot") and Path(m["screenshot"]).exists():
-            return m["screenshot"], m.get("url", "")
-    return "", ""
+def control_note(cid: str):
+    state = CONTROL.get(cid, "")
+    if state == "opening":
+        st.caption("✻ Opening the browser window on your screen…")
+    elif state == "open":
+        st.caption("The browser window is open on your screen (check the taskbar). Log in or take over there, "
+                   "then tell the agent “done”.")
+    elif state.startswith("error"):
+        st.caption(f"Couldn't open the window — {state[7:][:200]}")
 
 
-@st.fragment(run_every=1.0)
-def watch_panel(cid: str):
-    """Picture-in-picture live view of the agent's browser tab, refreshed every second."""
-    if ss.get("watch") != cid:
-        return
-    big = ss.get("watch_big", False)
-    with st.container(key="watchpanel_big" if big else "watchpanel"):
+def browser_card(steps: list, state: str, key: str, cid: str = ""):
+    """steps: [(name, args, res|None, label)]; state: live | done | wait. A live card shows the agent's browser
+    tab as it is right now; the chat's live view redraws it every second."""
+    last_label = steps[-1][3]
+    shot = next((r["screenshot"] for _, _, r, _ in reversed(steps) if r and r.get("screenshot")), None)
+    url = next((r["url"] for _, _, r, _ in reversed(steps) if r and r.get("url")), "")
+    frame = None
+    if state == "live" and cid:
         frame = web.peek(cid)
         if frame:
             ss[f"frame_{cid}"] = frame
         frame = frame or ss.get(f"frame_{cid}")
-        run = runner.get(cid)
-        live = bool(run and run.active)
-        if frame:
-            dot = '<span class="livedot"></span>Live' if live else "Agent's browser · idle"
-            st.markdown(f'<div class="wp-head">{dot} · {html.escape(_short_url(frame["url"]))}</div>',
-                        unsafe_allow_html=True)
-            st.image(frame["jpeg"], width="stretch")
-        else:
-            shot, url = last_shot((run.conv if run else ss.conv)["messages"])
-            st.markdown('<div class="wp-head">Last snapshot · the browser isn\'t open right now</div>',
-                        unsafe_allow_html=True)
-            if shot:
-                st.image(shot, width="stretch")
-            else:
-                st.caption("Nothing to show yet — the view appears once the agent opens a page.")
-        state = CONTROL.get(cid, "")
-        if state == "opening":
-            st.caption("✻ Opening the browser window on your screen…")
-        elif state == "open":
-            st.caption("The browser window is open on your screen (check the taskbar). Log in or take over there, "
-                       "then tell the agent “done”.")
-        elif state.startswith("error"):
-            st.caption(f"Couldn't open the window — {state[7:][:200]}")
-        c1, c2, c3 = st.columns([1.5, 1, 1])
-        if c1.button("Take control", icon=":material/open_in_new:", key=f"wp_ctl_{cid}", width="stretch",
-                     help="Open this page in a real window on your screen — to log in or click yourself"):
-            take_control(cid, (frame or {}).get("url", ""))
-        if c2.button("Smaller" if big else "Bigger", key=f"wp_size_{cid}", width="stretch",
-                     icon=":material/close_fullscreen:" if big else ":material/open_in_full:"):
-            ss.watch_big = not big
-        if c3.button("Close", key=f"wp_close_{cid}", icon=":material/close:", width="stretch"):
-            ss.watch = None
-            st.rerun()
-
-
-def browser_card(steps: list, state: str, key: str):
-    """steps: [(name, args, res|None, label)]; state: live | done | wait."""
-    last_label = steps[-1][3]
-    shot = next((r["screenshot"] for _, _, r, _ in reversed(steps) if r and r.get("screenshot")), None)
-    url = next((r["url"] for _, _, r, _ in reversed(steps) if r and r.get("url")), "")
-    icon = {"live": "<span>✻</span>", "done": "✓", "wait": "✋"}[state]
-    status = {"live": "Working", "done": "Completed", "wait": "Needs approval"}[state]
+        url = (frame or {}).get("url") or url
+    icon = {"live": "<span>✻</span>", "done": "✓", "wait": "✋", "error": "!"}[state]
+    status = {"live": "Working", "done": "Completed", "wait": "Needs approval", "error": "Failed"}[state]
     with st.container(key=f"bcard_{key}"):
         st.markdown(f'<div class="bhead"><div class="bicon {state}">{icon}</div><div>'
                     f'<div class="btitle">Browser</div><div class="bsub">{status} · {html.escape(last_label)}</div>'
                     f'</div></div>', unsafe_allow_html=True)
-        if shot and Path(shot).exists():
+        if frame:
+            st.markdown(f'<div class="wp-head"><span class="livedot"></span>Live · '
+                        f'{html.escape(_short_url(url))}</div>', unsafe_allow_html=True)
+            st.image(frame["jpeg"], width="stretch")
+        elif shot and Path(shot).exists():
             st.image(shot, width="stretch")
-        if state == "live":
-            if st.button("Watch live", icon=":material/visibility:", key=f"tk_{key}",
-                         help="Watch the agent's browser right here, live"):
-                ss.watch = ss.conv["id"]
-                st.rerun()
-            return
+        if state == "error":
+            err = str(steps[-1][2].get("content", "")).removeprefix("Tool error: RuntimeError: ")
+            st.caption(err.removesuffix(" Try a different approach.")[:400])
+        if cid:
+            control_note(cid)
         c1, c2 = st.columns(2)
         if url:
             c1.link_button("Open page", url, icon=":material/open_in_new:", width="stretch")
-        if c2.button("Watch live", icon=":material/visibility:", key=f"tk_{key}", width="stretch",
-                     help="Watch the agent's browser right here, live"):
-            ss.watch = ss.conv["id"]
-            st.rerun()
-        if len(steps) > 1:
+        if cid and c2.button("Take control", icon=":material/back_hand:", key=f"tk_{key}", width="stretch",
+                             help="Open this page in a real window on your screen — to log in or click yourself"):
+            take_control(cid, url)
+        if state != "live" and len(steps) > 1:
             with st.expander(f"{len(steps)} steps"):
                 for i, (_, _, r, label) in enumerate(steps, 1):
                     st.markdown(f'<div class="bstep">{i}. {html.escape(label)}'
@@ -473,12 +434,21 @@ def render_messages(conv: dict, msgs: list | None = None, running: bool = False)
                 first_plan.setdefault(turn, call["id"])
     turn = 0
 
-    def flush(last=False):
+    # the newest browser step of the chat: while the agent runs, its card shows the live browser
+    newest = next((c["id"] for m in reversed(msgs) for c in reversed(m.get("tool_calls") or [])
+                   if is_browser_step(c["function"]["name"], results.get(c["id"]))), None)
+
+    def flush():
         nonlocal steps, n
         if steps:
-            waiting = steps[-1][2] is None
-            state = ("live" if running and last else "wait") if waiting else "done"
-            browser_card(steps, state, f"{conv['id']}_{n}")
+            last_res = steps[-1][2]
+            if last_res and str(last_res.get("content", "")).startswith("Tool error"):
+                state = "error"
+            elif running and any(x[4] == newest for x in steps):
+                state = "live"
+            else:  # a step with no result in a stopped chat is waiting for the user's approval
+                state = "wait" if steps[-1][2] is None and not running else "done"
+            browser_card([x[:4] for x in steps], state, f"{conv['id']}_{n}", conv["id"])
             n += 1
             steps = []
 
@@ -503,7 +473,7 @@ def render_messages(conv: dict, msgs: list | None = None, running: bool = False)
                         plan_card(latest_plan.get(turn, []), running and turn == max(latest_plan, default=0))
                     continue
                 if is_browser_step(name, res):
-                    steps.append((name, args, res, step_label(name, args, prev_text)))
+                    steps.append((name, args, res, step_label(name, args, prev_text), call["id"]))
                     if res and "## Interactive elements" in res["content"]:
                         prev_text = res["content"]
                     continue
@@ -517,7 +487,7 @@ def render_messages(conv: dict, msgs: list | None = None, running: bool = False)
                     st.code(call["function"].get("arguments") or "{}", language="json")
                     if res:
                         st.text(res["content"][:4000])
-    flush(last=True)
+    flush()
 
 
 def approval_card(conv: dict, pending: dict):
@@ -719,8 +689,6 @@ def page_chat():
             ss.confirm_delete_chat = conv["id"]
             st.rerun()
 
-    if ss.get("watch") == conv["id"]:
-        watch_panel(conv["id"])
     if running:
         live_view(conv["id"])
         st.chat_input("Working in the background…", key="reply", disabled=True, **CHAT_KW)

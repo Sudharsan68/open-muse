@@ -11,8 +11,14 @@ from __future__ import annotations
 
 import asyncio
 import concurrent.futures
+import json
+import os
 import re
+import subprocess
+import sys
 import threading
+import time
+import types
 import uuid
 from concurrent.futures import Future
 from pathlib import Path
@@ -25,6 +31,8 @@ from .config import DATA_DIR
 UA = {"User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) "
                     "Chrome/131.0 Safari/537.36"}
 TIMEOUT = 20
+# logins persist here; HARNESS_BROWSER_PROFILE lets a second copy of the app (e.g. a test run) use its own
+PROFILE_DIR = Path(os.environ.get("HARNESS_BROWSER_PROFILE") or DATA_DIR / "browser-profile")
 SHOT_DIR = DATA_DIR / "browser-shots"
 
 
@@ -245,7 +253,14 @@ SNAPSHOT_JS = r"""
 """
 
 
-_tab = threading.local()
+# Process-wide state that must survive Streamlit reloading this module (it does when the file changes): a reload
+# that forgot the running Chromium would start a second one on the same profile, which Chromium refuses.
+_S = sys.modules.setdefault("_harness_web_state", types.ModuleType("_harness_web_state"))
+for _k, _v in {"browser": None, "lock": threading.Lock(), "tab": threading.local(), "window_state": {},
+               "force_visible": False}.items():
+    if not hasattr(_S, _k):
+        setattr(_S, _k, _v)
+_tab = _S.tab
 MAX_TABS = 8
 OFFSCREEN = {"left": -32000, "top": -32000}
 ONSCREEN = {"left": 80, "top": 40, "width": 1300, "height": 940}
@@ -274,8 +289,10 @@ async def _window(page, show: bool) -> None:
 
 
 class _Browser:
-    def __init__(self, visible: bool):
+    def __init__(self, visible: bool, profile: Path):
         self.visible = visible
+        self.profile = profile
+        self.note = ""          # told to the agent once, e.g. "using a temporary profile"
         self.loop = asyncio.new_event_loop()
         self.ready: Future = Future()
         self.pages: dict = {}   # tab key → page, least recently used first
@@ -307,7 +324,7 @@ class _Browser:
         self.pw = await async_playwright().start()
         pos = [] if self.visible else [f"--window-position={OFFSCREEN['left']},{OFFSCREEN['top']}"]
         self.ctx = await self.pw.chromium.launch_persistent_context(
-            str(DATA_DIR / "browser-profile"), headless=False, args=pos,
+            str(self.profile), headless=False, args=pos,
             viewport={"width": 1280, "height": 860}, user_agent=UA["User-Agent"])
         self.first = self.ctx.pages[0] if self.ctx.pages else await self.ctx.new_page()
         self.pages["main"] = self.first
@@ -384,30 +401,80 @@ class _Browser:
             pass
 
 
-_browser: _Browser | None = None
-_browser_lock = threading.Lock()
+WINDOW_STATE: dict[str, str] = _S.window_state  # UI status of 'Take control' per chat
 
 
-WINDOW_STATE: dict[str, str] = {}  # UI status of 'Take control' per chat
-_force_visible = False  # set by browser_handoff / "Take control": keep the window on screen for this app run
+def _profile_in_use(e: Exception) -> bool:
+    return "already in use" in str(e) or "existing browser session" in str(e)
+
+
+def _profile_holders(profile: Path) -> tuple[list[int], list[int]]:
+    """Chromium processes using this profile: (ours or abandoned → safe to close, owned by another live app)."""
+    if os.name != "nt":
+        return [], []
+    ps = ("Get-CimInstance Win32_Process | ForEach-Object { [pscustomobject]@{i=$_.ProcessId; p=$_.ParentProcessId; "
+          "n=$_.Name; c=$(if ($_.Name -eq 'chrome.exe') { $_.CommandLine } else { '' })} } | ConvertTo-Json -Compress")
+    try:
+        out = subprocess.run(["powershell", "-NoProfile", "-Command", ps], capture_output=True, text=True,
+                             timeout=30, creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0)).stdout
+        procs = {x["i"]: x for x in json.loads(out or "[]")}
+    except Exception:
+        return [], []
+    want = str(profile).lower().replace("/", "\\").rstrip("\\")
+    mine, others = [], []
+    for pid, x in procs.items():
+        cmd = (x.get("c") or "").lower().replace("/", "\\")
+        if "--type=" in cmd or f"--user-data-dir={want}" not in cmd:
+            continue
+        chain, cur, seen = [], x.get("p"), set()
+        while cur in procs and cur not in seen:  # ancestors: playwright's node driver, then the python app
+            seen.add(cur)
+            chain.append(cur)
+            cur = procs[cur].get("p")
+        app = next((a for a in chain if procs[a]["n"].lower().startswith("python")), None)
+        (mine if app is None or os.getpid() in chain else others).append(pid)
+    return mine, others
+
+
+def _launch(want: bool) -> _Browser:
+    try:
+        return _Browser(want, PROFILE_DIR)
+    except Exception as e:
+        if not _profile_in_use(e):
+            raise RuntimeError(f"Browser unavailable ({e}). Install it with: "
+                               ".venv\\Scripts\\python -m playwright install chromium") from e
+    # The profile is locked. A Chromium left by this app (a reload, a crash) or by an app that's gone: close it.
+    mine, others = _profile_holders(PROFILE_DIR)
+    for pid in mine:
+        subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True,
+                       creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0))
+    if mine:
+        time.sleep(2)
+        try:
+            return _Browser(want, PROFILE_DIR)
+        except Exception as e:
+            if not _profile_in_use(e):
+                raise RuntimeError(f"Browser unavailable ({e})") from e
+    # Another running copy of the harness has it: keep working in a separate profile (without saved logins)
+    alt = DATA_DIR / f"browser-profile-{os.getpid()}"
+    b = _Browser(want, alt)
+    b.note = (f"Using a temporary browser profile: another running copy of the harness has {PROFILE_DIR} "
+              f"(pids {others}). Saved logins aren't available here — close the other copy to get them back.")
+    return b
 
 
 def browser(visible: bool) -> _Browser:
-    global _browser
-    want = visible or _force_visible
-    with _browser_lock:
-        if _browser and not _browser.alive:
-            _browser.close()
-            _browser = None
-        if _browser is None:
-            try:
-                _browser = _Browser(want)
-            except Exception as e:
-                raise RuntimeError(f"Browser unavailable ({e}). Install it with: "
-                                   ".venv\\Scripts\\python -m playwright install chromium") from e
-        elif _browser.visible != want:
-            _browser.set_visible(want, current_tab())
-        return _browser
+    want = visible or _S.force_visible
+    with _S.lock:
+        b = _S.browser
+        if b and not b.alive:
+            b.close()
+            b = _S.browser = None
+        if b is None:
+            b = _S.browser = _launch(want)
+        elif b.visible != want:
+            b.set_visible(want, current_tab())
+        return b
 
 
 async def _snapshot(page, max_chars: int = 7000) -> str:
@@ -451,6 +518,9 @@ async def _result(page) -> dict:
         shot = await _shot(page)
     except Exception:
         shot = ""
+    b = _S.browser
+    if b and b.note:  # say it once, so the agent can tell the user
+        text, b.note = f"(Note: {b.note})\n\n{text}", ""
     return {"text": text, "screenshot": shot, "url": page.url, "title": await page.title()}
 
 
@@ -462,7 +532,7 @@ async def _peek(page):
 def peek(tab: str) -> dict | None:
     """Live look at a task's tab for the in-chat viewer. Never starts a browser or opens a tab, and doesn't wait
     for the tab's current step."""
-    b = _browser
+    b = _S.browser
     if not b or not b.alive:
         return None
     try:
@@ -481,8 +551,7 @@ async def _show(page, url: str = ""):
 def show_window(tab: str, url: str = "") -> str:
     """Put the agent's browser window for this task on the user's screen (to log in or take over).
     The page stays exactly where it is — other tasks' tabs keep running."""
-    global _force_visible
-    _force_visible = True
+    _S.force_visible = True
     b = browser(True)
     return b.call(_show, url, tab=tab, timeout=60)
 
@@ -523,7 +592,7 @@ def consequential_reason(name: str, args: dict) -> str:
         return ""
     if name == "browser_type" and not args.get("press_enter"):
         return ""
-    b = _browser
+    b = _S.browser
     if not b or not b.alive:
         return ""
     try:
@@ -673,8 +742,7 @@ async def _handoff(page):
 def handoff(visible_setting: bool, reason: str):
     """Put this task's browser window on the user's screen (same page, same profile) so they can log in or
     solve a captcha. The page isn't reloaded and other tasks keep their tabs."""
-    global _force_visible
-    _force_visible = True
+    _S.force_visible = True
     r = browser(True).call(_handoff)
     r["text"] = (f"The browser window is now open on the user's screen at {r['url']}. Tell the user exactly what to "
                  f"do there ({reason}) and END YOUR TURN. When they reply 'done', call browser_read and continue. "
