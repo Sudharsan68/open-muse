@@ -1,7 +1,7 @@
 """Agent workspace: SOUL.md, MEMORY.md, daily memory logs and skills/.
 
-Layout mirrors the OpenClaw workspace (~/.openclaw/workspace) so the same
-folder can be synced into OpenClaw unchanged.
+Layout is the OpenClaw workspace layout, and on the OpenClaw backend this folder *is* OpenClaw's workspace
+(agents.defaults.workspace, set by core/openclaw.py), so persona, memory and skills are shared directly.
 """
 from __future__ import annotations
 
@@ -148,22 +148,3 @@ def build_system_prompt(extra_sections: list[str] | None = None) -> str:
     parts.extend(extra_sections or [])
     parts.append(f"Current date: {dt.date.today().isoformat()}")
     return "\n\n".join(parts)
-
-
-# ---------------------------------------------------------------- openclaw sync
-def sync_to_openclaw(target: str) -> list[str]:
-    """Copy workspace files (persona, memory, skills) into an OpenClaw workspace."""
-    dst = Path(target).expanduser()
-    dst.mkdir(parents=True, exist_ok=True)
-    copied = []
-    for name in CORE_FILES:
-        src = ws_path(name)
-        if src.exists():
-            shutil.copy2(src, dst / name)
-            copied.append(name)
-    for folder in ("skills", "memory"):
-        src = ws_path(folder)
-        if src.exists():
-            shutil.copytree(src, dst / folder, dirs_exist_ok=True)
-            copied.append(f"{folder}/")
-    return copied

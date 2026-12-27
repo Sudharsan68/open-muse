@@ -18,7 +18,7 @@ import streamlit as st
 import subprocess
 from pathlib import Path
 
-from core import agent, db, knowledge, runner, scheduler, store, trackers, web, workspace
+from core import agent, chats, db, knowledge, openclaw, runner, scheduler, store, trackers, web, workspace
 from core.config import (DEFAULT_JOB_RULES, PROFILE_FIELDS, PROVIDER_HINTS, PROVIDER_PRESETS, active_model, load_settings, new_id,
                          save_settings)
 from core.connectors import REGISTRY
@@ -56,6 +56,26 @@ except Exception as e:  # no database yet → explain and offer to start the loc
 
 _start_scheduler()
 
+
+@st.cache_resource
+def _start_openclaw() -> str:
+    """Once per app start: write the settings into OpenClaw's config and start its gateway if it isn't running."""
+    s = load_settings()
+    if s["backend"] != "openclaw":
+        return ""
+    try:
+        openclaw.apply(s)
+        save_settings(s)  # keeps a newly generated gateway token
+        ok, _ = openclaw.status(s)
+        if not ok and s["openclaw"].get("auto_start", True) and openclaw.cli():
+            return openclaw.start(s)
+    except Exception as e:
+        return f"error: {e}"
+    return ""
+
+
+_start_openclaw()
+
 ss = st.session_state
 ss.setdefault("settings", load_settings())
 ss.setdefault("page", "chat")
@@ -66,6 +86,11 @@ S = ss.settings
 
 
 def persist():
+    if S["backend"] == "openclaw":  # models, keys and the fast model reach OpenClaw on every save
+        try:
+            openclaw.apply(S)
+        except Exception as e:
+            st.toast(f"OpenClaw config not updated: {e}", icon=":material/warning:")
     save_settings(S)
 
 
@@ -438,6 +463,7 @@ def render_messages(conv: dict, msgs: list | None = None, running: bool = False)
     steps, prev_text, n = [], "", 0
     # one checklist per turn: drawn where the first plan appears, showing the latest version of it
     latest_plan, turn, first_plan = {}, 0, {}
+    msgs = [m for m in msgs if not m.get("nudge")]  # the harness's own "call the tool" nudges
     for m in msgs:
         if m["role"] == "user":
             turn += 1
@@ -603,8 +629,10 @@ def submit(conv: dict, value) -> None:
     conv["messages"].append({"role": "user", "content": content, "display": text, "attachments": names})
     if conv["title"] == "New chat":
         conv["title"] = (text or (names[0] if names else "New chat"))[:48]
-    store.save_conversation(conv)  # also un-archives a session you continue
-    conv["archived"] = False
+    store.save_conversation(conv)
+    if conv.get("archived"):  # sending a message restores an archived chat
+        chats.set_archived([conv["id"]], False)
+        conv["archived"] = False
     st.query_params["s"] = conv["id"]
     runner.start(conv)
     st.rerun()
@@ -653,9 +681,12 @@ def page_chat():
             set_flag(conv["id"], pinned=not conv.get("pinned"))
             st.rerun()
         if st.button("Unarchive" if conv.get("archived") else "Archive", icon=":material/archive:", width="stretch"):
-            set_flag(conv["id"], archived=not conv.get("archived"))
-            if conv.get("archived"):
+            archiving = not conv.get("archived")
+            chats.set_archived([conv["id"]], archiving)
+            conv["archived"] = archiving
+            if archiving:
                 new_chat()
+                st.toast("Chat archived — find it in Chats → Archived", icon=":material/archive:")
             st.rerun()
         slug = "".join(ch if ch.isalnum() else "-" for ch in conv["title"])[:40] or "chat"
         st.download_button("Export Markdown", store.export_markdown(conv["id"]), f"{slug}.md",
@@ -672,9 +703,20 @@ def page_chat():
             conv["title"], conv["space_id"] = new_title, sid
             store.save_conversation(conv)
             st.rerun()
-        if st.button("Delete chat", icon=":material/delete:", width="stretch"):
-            store.delete_conversation(conv["id"])
-            new_chat()
+        if ss.get("confirm_delete_chat") == conv["id"]:
+            st.warning("Delete this chat permanently? Its messages, screenshots and OpenClaw session go too.")
+            y, n = st.columns(2)
+            if y.button("Delete", type="primary", key="del_yes", width="stretch"):
+                ss.pop("confirm_delete_chat", None)
+                chats.delete([conv["id"]])
+                new_chat()
+                st.toast("Chat deleted", icon=":material/delete:")
+                st.rerun()
+            if n.button("Cancel", key="del_no", width="stretch"):
+                ss.pop("confirm_delete_chat", None)
+                st.rerun()
+        elif st.button("Delete chat", icon=":material/delete:", width="stretch"):
+            ss.confirm_delete_chat = conv["id"]
             st.rerun()
 
     if ss.get("watch") == conv["id"]:
@@ -732,19 +774,24 @@ def page_chats():
     b[0].caption(f"{len(sessions)} chats" + (f" · {len(selected)} selected" if selected else ""))
     if selected:
         if b[1].button("Archive", key="bulk_arch", disabled=view == "Archived"):
-            store.set_archived(selected, True)
+            chats.set_archived(selected, True)
+            if ss.conv["id"] in selected:
+                ss.conv["archived"] = True
             st.rerun()
         if b[2].button("Restore", key="bulk_unarch", disabled=view != "Archived"):
-            store.set_archived(selected, False)
+            chats.set_archived(selected, False)
+            if ss.conv["id"] in selected:
+                ss.conv["archived"] = False
             st.rerun()
         if b[3].button("Delete", key="bulk_del", type="primary"):
             ss.confirm_delete = selected
     if ss.get("confirm_delete"):
         n = len(ss.confirm_delete)
-        st.warning(f"Delete {n} chat{'s' if n > 1 else ''} permanently? This can't be undone.")
+        st.warning(f"Delete {n} chat{'s' if n > 1 else ''} permanently? Messages, screenshots and OpenClaw "
+                   "sessions go too. This can't be undone.")
         y, no, _ = st.columns([1, 1, 5])
         if y.button("Delete", type="primary", key="bulk_yes"):
-            store.delete_sessions(ss.confirm_delete)
+            chats.delete(ss.confirm_delete)
             if ss.conv["id"] in ss.confirm_delete:
                 new_chat()
                 ss.page = "chats"
@@ -781,7 +828,9 @@ def page_chats():
                     set_flag(c["id"], pinned=not c["pinned"])
                     st.rerun()
                 if st.button("Restore" if c["archived"] else "Archive", key=f"ar_{c['id']}", width="stretch"):
-                    set_flag(c["id"], archived=not c["archived"])
+                    chats.set_archived([c["id"]], not c["archived"])
+                    if ss.conv["id"] == c["id"]:
+                        ss.conv["archived"] = not c["archived"]
                     st.rerun()
                 slug = "".join(ch if ch.isalnum() else "-" for ch in c["title"])[:40] or "chat"
                 st.download_button("Export Markdown", store.export_markdown(c["id"]), f"{slug}.md",
@@ -1189,9 +1238,11 @@ def page_settings():
     with t_prof:
         with st.form("profile"):
             S["user_name"] = st.text_input("What should the agent call you?", S.get("user_name", ""))
-            choice = st.radio("Where should chats run?", ["direct", "openclaw"], index=0 if S["backend"] == "direct" else 1,
-                              format_func=lambda x: {"direct": "Direct — call a model API (OpenAI, Anthropic, Ollama…)",
-                                                     "openclaw": "OpenClaw gateway — use a running OpenClaw agent"}[x])
+            choice = st.radio("Where should chats run?", ["openclaw", "direct"], index=0 if S["backend"] == "openclaw" else 1,
+                              format_func=lambda x: {
+                                  "openclaw": "OpenClaw (recommended) — OpenClaw runs the agent with the models from "
+                                              "Models & API keys",
+                                  "direct": "Direct — the harness calls the model API itself (no OpenClaw)"}[x])
             if st.form_submit_button("Save", type="primary"):
                 S["backend"] = choice
                 persist()
@@ -1280,36 +1331,64 @@ def page_settings():
 
     with t_oc:
         oc = S["openclaw"]
+        st.caption("OpenClaw is the agent: it runs each chat with its own tools, memory, skills and model "
+                   "fallbacks. The harness gives it the models and API keys from **Models & API keys**, shares this "
+                   "app's `workspace/` folder with it (persona, memory, skills), and lends it the approval-gated "
+                   "browser, job search, documents, trackers and connected apps.")
+        ok, state = openclaw.status(S)
+        (st.success if ok else st.warning)(state, icon=":material/check_circle:" if ok else ":material/warning:")
+        if not S["models"]:
+            st.info("Add a model in **Models & API keys** — OpenClaw uses it for every chat.")
+        c1, c2, c3, c4 = st.columns(4)
+        if c1.button("Apply settings", icon=":material/sync:", width="stretch",
+                     help=f"Write models, API keys, workspace and gateway settings into {openclaw.config_path()}"):
+            try:
+                changed = openclaw.apply(S)
+                persist()
+                st.success("Updated OpenClaw's config — the gateway picks it up by itself." if changed
+                           else "OpenClaw's config is already up to date.")
+            except Exception as e:
+                st.error(str(e))
+        if c2.button("Start gateway", icon=":material/play_arrow:", width="stretch", disabled=ok):
+            try:
+                st.success(openclaw.start(S))
+                persist()
+            except Exception as e:
+                st.error(str(e))
+        if c3.button("Stop gateway", icon=":material/stop_circle:", width="stretch",
+                     disabled=not openclaw.started_here(), help="Only a gateway the harness started"):
+            st.info(openclaw.stop())
+        if c4.button("Test", icon=":material/bolt:", width="stretch", disabled=not ok):
+            try:
+                st.info(f"OpenClaw replied: {agent.test_connection({**S, 'backend': 'openclaw'})}")
+            except Exception as e:
+                st.error(str(e))
         with st.form("oc"):
-            oc["gateway_url"] = st.text_input("Gateway URL", oc["gateway_url"])
-            oc["token"] = st.text_input("Gateway token", oc.get("token", ""), type="password")
+            oc["gateway_url"] = st.text_input("Gateway URL", oc["gateway_url"],
+                                              help="Loopback only — the gateway token is an owner credential")
             oc["agent_id"] = st.text_input("Agent id", oc.get("agent_id") or "default")
-            oc["model_override"] = st.text_input("Model override (optional)", oc.get("model_override", ""),
-                                                 help="x-openclaw-model, e.g. openai/gpt-5.4")
-            oc["workspace_path"] = st.text_input("OpenClaw workspace folder", oc["workspace_path"])
-            c1, c2, c3 = st.columns(3)
-            saved, tested = c1.form_submit_button("Save"), c2.form_submit_button("Test gateway")
-            synced = c3.form_submit_button("Sync workspace → OpenClaw")
-        if saved or tested or synced:
-            persist()
-        if tested:
-            try:
-                st.info(f"Gateway replied: {agent.test_connection({**S, 'backend': 'openclaw'})}")
-            except Exception as e:
-                st.error(str(e))
-        if synced:
-            try:
-                st.success("Copied: " + ", ".join(workspace.sync_to_openclaw(oc["workspace_path"])))
-            except Exception as e:
-                st.error(str(e))
-        st.markdown("""
-**One-time OpenClaw setup** (PowerShell):
+            oc["auto_start"] = st.toggle("Start the gateway with the harness", oc.get("auto_start", True))
+            with st.expander("Advanced"):
+                oc["token"] = st.text_input("Gateway token", oc.get("token", ""), type="password",
+                                            help="Generated by the harness and written into OpenClaw's config")
+                oc["model_override"] = st.text_input("Model override (optional)", oc.get("model_override", ""),
+                                                     help="x-openclaw-model. Leave empty to use the active model "
+                                                          "from Models & API keys.")
+            if st.form_submit_button("Save"):
+                persist()
+                st.rerun()
+        log = openclaw.log_tail()
+        if log:
+            with st.expander("Gateway log"):
+                st.code(log, language="text")
+        if not openclaw.cli():
+            st.markdown(f"""
+**Install OpenClaw once** (PowerShell, needs Node.js 24.16 or newer — `node --version`):
 ```powershell
-npm install -g openclaw@latest --allow-scripts=openclaw
-openclaw onboard
-openclaw config set gateway.http.endpoints.chatCompletions.enabled true
-openclaw gateway run
-```""")
+npm install -g openclaw@latest --allow-scripts=esbuild,protobufjs,openclaw
+```
+Then press **Start gateway**. The harness writes OpenClaw's config ({openclaw.config_path()}) for you —
+no `openclaw onboard` needed.""")
 
     with t_agent:
         a = S["agent"]
@@ -1331,7 +1410,8 @@ openclaw gateway run
         ap = S["approvals"]
         with st.form("appr"):
             ap["mode"] = st.radio("Ask before…", ["sensitive", "all", "never"], index=["sensitive", "all", "never"].index(ap["mode"]),
-                                  format_func=lambda x: {"sensitive": "Sensitive actions (send email, POST to APIs, schedule tasks) — recommended",
+                                  format_func=lambda x: {"sensitive": "Sensitive actions (send email, POST to APIs, schedule "
+                                                                      "tasks, Submit/Apply/Send/Pay clicks) — recommended",
                                                          "all": "Every tool call", "never": "Never ask (not recommended)"}[x])
             all_names = sorted(agent.collect_tools({**S, "connectors": {k: {**v, "enabled": True} for k, v in S["connectors"].items()}}))
             ap["always_allow"] = st.multiselect("Always allowed without asking", sorted(set(all_names) | set(ap["always_allow"])),

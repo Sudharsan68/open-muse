@@ -9,7 +9,7 @@ import datetime as dt
 import threading
 import time
 
-from . import agent, store, web
+from . import agent, db, openclaw, store, web
 from .config import load_settings
 
 
@@ -115,18 +115,32 @@ class Run:
         self._save()
         return limited and self.status == "running" and self._wait_for_reset(title)
 
+    def _archive_if_archived(self, settings):
+        """The chat was archived while this run worked: archive its OpenClaw session now that the run is over."""
+        if settings["backend"] != "openclaw":
+            return
+        try:
+            row = db.one("SELECT archived FROM sessions WHERE id=%s", (self.conv["id"],))
+            if row and row["archived"]:
+                openclaw.set_session_archived(settings, self.conv["id"], True)
+        except Exception as e:
+            store.log("chat", "OpenClaw session archive", str(e)[:300], "error", self.conv["id"])
+
     def _finish(self, settings, title):
         if self.status == "running":
             self.status = "done"
         self.buf = ""
         self._save()
         self.finished = time.time()
+        self._archive_if_archived(settings)
         long_job = self.finished - self.started > 45 or self.steps >= 4
         if self.status == "done" and long_job:
             store.notify(f"✓ {title}", self.final[:600], self.conv["id"], "update")
         elif self.status == "error":
             store.notify(f"{title} stopped", self.error[:600], self.conv["id"], "error")
-        if self.status == "done" and self.final and settings["agent"].get("auto_memory"):
+        # On OpenClaw, memory is OpenClaw's own job (it writes MEMORY.md in the shared workspace)
+        if self.status == "done" and self.final and settings["agent"].get("auto_memory") \
+                and settings["backend"] != "openclaw":
             user_text = next((m.get("display", m["content"]) for m in reversed(self.conv["messages"])
                               if m["role"] == "user"), "")
             try:

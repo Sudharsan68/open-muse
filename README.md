@@ -55,23 +55,39 @@ cd harness
 .\run.ps1          # creates .venv, installs deps, opens http://localhost:8501
 ```
 
-## Two backends (Settings → Backend)
+## OpenClaw is the agent core (Settings → Profile → Where should chats run?)
 
-| Backend | What happens |
+```
+UI (you type) ──► harness ──► OpenClaw gateway  POST /v1/chat/completions  model "openclaw/default"
+                                │  OpenClaw runs the turn: model calls with YOUR keys from Settings → Models,
+                                │  its own tools (web_search, web_fetch, memory, skills, sub-agents, planning),
+                                │  model fallbacks, one session per chat (user = "harness:<chat id>")
+                    ◄── tool call (browser_*, job_search, create_document, trackers, email…)
+  harness runs it (approval card + screenshot in the chat when it submits/sends/buys) ──► result ──► OpenClaw
+```
+
+What the harness writes into `~/.openclaw/openclaw.json` (on every settings save; other keys are untouched):
+
+| OpenClaw key | From the harness |
 |---|---|
-| **Direct** | The harness builds the prompt from SOUL/IDENTITY/USER/AGENTS/MEMORY + daily notes + skill list and calls your model API (OpenAI, Anthropic, OpenRouter, Groq, Ollama, LM Studio — anything OpenAI-compatible). |
-| **OpenClaw** | Chats go to a running OpenClaw gateway (`POST /v1/chat/completions`, model `openclaw/<agent>`). OpenClaw reads persona/memory/skills from its own workspace — press **Sync workspace → OpenClaw** to push these files there. |
+| `models.providers.harness-*` | each model + API key in **Models & API keys** (OpenAI-compatible) |
+| `agents.defaults.model` | active model = primary, the others = fallbacks; fast model = `utilityModel` |
+| `agents.defaults.workspace` | this `workspace/` folder — persona, MEMORY.md and skills are shared, nothing to sync |
+| `gateway.*` | loopback, port from the Gateway URL, a generated token, chat-completions endpoint on |
+| `tools.deny: ["browser"]` | OpenClaw uses the harness browser (approvals, screenshots, your logins) instead |
 
-In both modes the harness passes its tools (knowledge search, memory, skills, connectors) as client tools.
+The harness starts `openclaw gateway run` itself (log: `data/openclaw-gateway.log`); Settings → OpenClaw shows
+its status with Start/Stop/Test. **Direct** is still there: the harness runs its own loop against the model API.
 
-### OpenClaw setup
+### OpenClaw install (once)
+
+Needs Node.js 24.16 or newer:
 
 ```powershell
-npm install -g openclaw@latest --allow-scripts=openclaw
-openclaw onboard
-openclaw config set gateway.http.endpoints.chatCompletions.enabled true
-openclaw gateway run
+npm install -g openclaw@latest --allow-scripts=esbuild,protobufjs,openclaw
 ```
+
+No `openclaw onboard` needed — the harness writes the config.
 
 ## Agent tools
 

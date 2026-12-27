@@ -51,8 +51,11 @@ they override anything here. The final Submit pauses for the user's approval aut
 
 ## 6. Track
 `tracker_add("job applications", {company, role, jd_link, resume_version, status, confirmation, applied_on,
-channel ("portal" | "cold email"), reply})` — status one of: applied – confirmed, submitted – unconfirmed,
-skipped – <reason>, emailed, bounced, replied.
+channel ("portal" | "cold email"), reply})` — status one of: shortlisted, verified – open, applied – confirmed,
+submitted – unconfirmed, waiting for user – <what>, skipped – <reason>, emailed, bounced, replied.
+One row per company + role: tracker_add updates it. The harness rejects "verified – open" unless the official
+page was opened in this chat, "applied – confirmed" without an approved Submit and a confirmation, and "emailed"
+without a sent email — record what actually happened instead.
 
 ## 7. Report
 Per job: ✓ confirmed (ID) / ⚠ submitted, unconfirmed / ✗ skipped (why) / ✋ waiting for the user (what).

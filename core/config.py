@@ -40,9 +40,9 @@ DEFAULT_JOB_RULES = """Goal: maximize company replies, not application count.
 DEFAULT_SETTINGS = {
     "user_name": "",
     "theme": "light",  # light | dark
+    # "openclaw" = OpenClaw runs the agent (it uses the models below; see core/openclaw.py)
     # "direct" = harness runs its own agent loop against a model API
-    # "openclaw" = chat is forwarded to a running OpenClaw gateway
-    "backend": "direct",
+    "backend": "openclaw",
     "active_model_id": None,
     "fast_model_id": None,  # optional cheaper model for titles, memory extraction and other small jobs
     "models": [],  # {id, name, base_url, api_key, model, temperature}
@@ -51,7 +51,7 @@ DEFAULT_SETTINGS = {
         "token": "",
         "agent_id": "default",
         "model_override": "",
-        "workspace_path": str(Path.home() / ".openclaw" / "workspace"),
+        "auto_start": True,    # start `openclaw gateway run` with the harness when it isn't running
     },
     "connectors": {},  # key: {"enabled": bool, ...fields}
     "agent": {
