@@ -1,0 +1,6 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- The harness is reached over Tailscale (http://100.x.y.z:8501). Tailscale encrypts that traffic end to end
+     (WireGuard), so plain HTTP inside it is fine; the app only ever loads the harness address you connect to. -->
+<network-security-config>
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>

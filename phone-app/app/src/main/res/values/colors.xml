@@ -1,0 +1,9 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="aegean">#1D4E89</color>
+    <color name="gold">#D4A84B</color>
+    <color name="nyx">#16130F</color>
+    <color name="papyrus">#F2E8D5</color>
+    <color name="muted">#B3A68C</color>
+    <color name="card">#201A14</color>
+</resources>

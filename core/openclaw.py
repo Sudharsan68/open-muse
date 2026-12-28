@@ -54,6 +54,15 @@ def _slug(s: str) -> str:
     return re.sub(r"[^a-z0-9]+", "-", s.lower()).strip("-")[:24] or "model"
 
 
+LOCAL_CONTEXT = 32768  # tokens for local Ollama models: fits the agent's prompt + tools + a page on an 8 GB GPU
+
+
+def is_ollama(m: dict) -> bool:
+    """A model served by a local Ollama (default port 11434)."""
+    u = urlparse(m.get("base_url", ""))
+    return u.port == 11434 or "ollama" in (u.hostname or "") and u.hostname != "ollama.com"
+
+
 def provider_id(m: dict) -> str:
     return f"{PROVIDER_PREFIX}{_slug(m.get('name') or 'model')}-{m['id'][:6]}"
 
@@ -100,7 +109,15 @@ def desired(settings: dict, cfg: dict) -> dict:
     for m in settings.get("models", []):
         entry = {"name": m.get("name") or m["model"], "baseUrl": m["base_url"].rstrip("/"),
                  "api": "openai-completions", "models": [{"id": m["model"], "name": m.get("name") or m["model"]}]}
-        if m.get("api_key"):
+        if is_ollama(m):
+            # Native Ollama API: sends num_ctx with every request (Ollama's /v1 ignores it and falls back to a small
+            # default that would cut off the agent's prompt) and handles Qwen-style thinking properly.
+            ctx = int(m.get("context") or LOCAL_CONTEXT)
+            entry.update(baseUrl=re.sub(r"/v1/?$", "", entry["baseUrl"]), api="ollama", apiKey="ollama-local")
+            entry["models"][0].update(reasoning=True, input=["text", "image"], contextWindow=ctx,
+                                      contextTokens=ctx, maxTokens=8192, params={"num_ctx": ctx},
+                                      cost={"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0})
+        elif m.get("api_key"):
             entry["apiKey"] = m["api_key"]
         providers[provider_id(m)] = entry
 
@@ -123,9 +140,12 @@ def desired(settings: dict, cfg: dict) -> dict:
         if name not in deny:
             deny.append(name)
     tools["deny"] = deny
-    # With Tool Search on (OpenClaw's default) client tools are search-only: the model never sees browser_open,
-    # job_search… unless it searches for them first, and it often doesn't. Give it direct schemas instead.
-    tools["toolSearch"] = False
+    # Tool Search's default mode makes client tools search-only: the model never sees browser_open, job_search…
+    # unless it searches first, and it often doesn't. Sending every schema directly (toolSearch: false) costs
+    # ~60k tokens of OpenClaw's own tools per request — more than a local model's whole window. "directory" mode
+    # keeps the harness (client) tools and core primitives direct and defers only OpenClaw's optional tools
+    # behind tool_search, which they rarely need here.
+    tools["toolSearch"] = {"mode": "directory", "include": [{"source": "openclaw"}]}
     return cfg
 
 

@@ -18,12 +18,28 @@ import streamlit as st
 import subprocess
 from pathlib import Path
 
-from core import agent, chats, db, knowledge, openclaw, runner, scheduler, store, trackers, web, workspace
+from core import accounts, agent, chats, db, knowledge, openclaw, remote, runner, scheduler, store, trackers, web, workspace
 from core.config import (DEFAULT_JOB_RULES, PROFILE_FIELDS, PROVIDER_HINTS, PROVIDER_PRESETS, active_model, load_settings, new_id,
                          save_settings)
 from core.connectors import REGISTRY
 
-st.set_page_config(page_title="Harness", page_icon="✨", layout="wide", initial_sidebar_state="expanded")
+st.set_page_config(page_title="Harness", page_icon="🏛️", layout="wide", initial_sidebar_state="auto")  # collapsed on phones
+
+
+def _remote_gate():
+    """Anyone who isn't this PC must come over Tailscale with the access key (core/remote.py)."""
+    if st.session_state.get("remote_ok"):
+        return
+    ok, why = remote.check(load_settings(), remote.peer_ip(), st.query_params.get("key"))
+    if ok:
+        st.session_state.remote_ok = True
+        return
+    st.markdown("## 🏛️ Harness")
+    st.warning(why, icon=":material/lock:")
+    st.stop()
+
+
+_remote_gate()
 
 
 @st.cache_resource
@@ -94,30 +110,74 @@ def persist():
     save_settings(S)
 
 
-# ============================================================================ theme
+# ============================================================================ theme (Greek)
+import math as _math
+
 from streamlit import config as _stconfig
 
+# Day: Aegean blue on Santorini marble, gold leaf. Night: Nyx — black-figure pottery, terracotta and gold.
 PALETTES = {
-    "light": dict(bg="#FAF9F5", side="#F4F2EC", line="#E8E5DA", ink="#1F1E1D", muted="#73726C", clay="#D97757",
-                  bubble="#F0EEE6", card="#FFFFFF", hover="#EAE7DE", active="#E4E0D5", primary="#C96442",
-                  second="#F0EEE6", shadow="rgba(30,25,10,.06)"),
-    "dark": dict(bg="#262624", side="#1F1E1D", line="#3A3935", ink="#F2F0E8", muted="#A19F97", clay="#D97757",
-                 bubble="#141413", card="#30302E", hover="#2C2B28", active="#34332F", primary="#D97757",
-                 second="#30302E", shadow="rgba(0,0,0,.35)"),
+    "light": dict(bg="#F7F4EC", side="#EFE9DC", line="#DDD4C1", ink="#1B2433", muted="#6B6656", clay="#B08A2E",
+                  bubble="#E2EAF4", card="#FFFDF8", hover="#E7E0CF", active="#DCE5F1", primary="#1D4E89",
+                  second="#EEE8DA", shadow="rgba(29,78,137,.10)", gold="#B08A2E", terra="#B5532E",
+                  olive="#5E7A3A", aegean="#1D4E89", vein="rgba(176,138,46,.05)", code="#9A4526"),
+    "dark": dict(bg="#16130F", side="#100E0B", line="#3A3127", ink="#F2E8D5", muted="#B3A68C", clay="#D4A84B",
+                 bubble="#2A221A", card="#201A14", hover="#2A231B", active="#3A2A1E", primary="#B4502A",
+                 second="#241D16", shadow="rgba(0,0,0,.45)", gold="#D4A84B", terra="#D2774A",
+                 olive="#9BB06A", aegean="#6FA3D8", vein="rgba(212,168,75,.025)", code="#E39A6F"),
 }
+FONTS = {
+    "theme.font": "'EB Garamond':https://fonts.googleapis.com/css2?family=EB+Garamond:wght@400;500;600;700&display=swap",
+    "theme.headingFont": "Cinzel:https://fonts.googleapis.com/css2?family=Cinzel:wght@400;500;600;700&display=swap",
+    "theme.baseFontSize": 17,
+    "theme.baseRadius": "6px",
+}
+
 THEME = S.get("theme", "light") if S.get("theme") in PALETTES else "light"
 P = PALETTES[THEME]
+
+
+def _vergina_sun(rays: int = 16) -> str:
+    """The 16-ray Vergina sun, used as the 'working' spinner and the greeting's emblem."""
+    pts = []
+    for i in range(rays):
+        a = 2 * _math.pi * i / rays
+        for da, r in ((-0.13, 17), (0, 49), (0.13, 17)):
+            pts.append(f"{r * _math.sin(a + da):.1f},{-r * _math.cos(a + da):.1f}")
+    return (f'<svg class="sun" viewBox="-50 -50 100 100" aria-hidden="true"><polygon fill="currentColor" '
+            f'points="{" ".join(pts)}"/><circle r="12" fill="currentColor"/></svg>')
+
+
+SUN = _vergina_sun()
+TEMPLE = ('<svg class="temple" viewBox="0 0 24 24" aria-hidden="true"><g fill="currentColor">'
+          '<path d="M1.5 8.2 12 2.5l10.5 5.7z"/><rect x="2.5" y="9" width="19" height="1.6"/>'
+          '<rect x="4" y="11.3" width="2.2" height="7.4"/><rect x="8.6" y="11.3" width="2.2" height="7.4"/>'
+          '<rect x="13.2" y="11.3" width="2.2" height="7.4"/><rect x="17.8" y="11.3" width="2.2" height="7.4"/>'
+          '<rect x="2.5" y="19.3" width="19" height="1.4"/><rect x="1.5" y="21.1" width="21" height="1.4"/></g></svg>')
+
+
+def _meander(color: str) -> str:
+    """A Greek-key (meander) tile as a CSS background image."""
+    c = color.replace("#", "%23")
+    svg = (f"<svg xmlns='http://www.w3.org/2000/svg' width='20' height='20' viewBox='0 0 20 20'>"
+           f"<path d='M0 19H20M2 19V1H18V15H6V5H14V11H10' fill='none' stroke='{c}' stroke-width='1.6'/></svg>")
+    return f'url("data:image/svg+xml;utf8,{svg}")'
 
 
 def _apply_streamlit_theme() -> bool:
     """Set Streamlit's own theme so widgets match. Returns True if it changed."""
     wanted = {"theme.base": THEME, "theme.primaryColor": P["primary"], "theme.backgroundColor": P["bg"],
-              "theme.secondaryBackgroundColor": P["second"], "theme.textColor": P["ink"]}
+              "theme.secondaryBackgroundColor": P["second"], "theme.textColor": P["ink"],
+              "theme.borderColor": P["line"], "theme.linkColor": P["aegean"], "theme.codeTextColor": P["code"],
+              "theme.codeBackgroundColor": P["second"], **FONTS}
     changed = False
     for k, v in wanted.items():
-        if _stconfig.get_option(k) != v:
-            _stconfig.set_option(k, v)
-            changed = True
+        try:
+            if _stconfig.get_option(k) != v:
+                _stconfig.set_option(k, v)
+                changed = True
+        except Exception:  # an option this Streamlit version doesn't have
+            pass
     return changed
 
 
@@ -130,66 +190,114 @@ def toggle_theme():
     save_settings(S)
 
 
+KEY = _meander(P["gold"])
 st.markdown(f"""
 <style>
-@import url('https://fonts.googleapis.com/css2?family=Source+Serif+4:opsz,wght@8..60,300;8..60,400;8..60,500&display=swap');
-.stApp {{ background: {P['bg']}; color: {P['ink']}; }}
+@import url('https://fonts.googleapis.com/css2?family=Cinzel:wght@400;500;600;700&family=EB+Garamond:ital,wght@0,400;0,500;0,600;1,400&family=GFS+Didot&display=swap');
+.stApp {{ background: {P['bg']}; color: {P['ink']};
+  background-image: linear-gradient(118deg, transparent 30%, {P['vein']} 45%, transparent 60%),
+                    linear-gradient(62deg, transparent 50%, {P['vein']} 63%, transparent 76%); background-attachment: fixed; }}
 header[data-testid="stHeader"] {{ background: transparent; }}
 [data-testid="stMainMenu"], [data-testid="stAppDeployButton"], [data-testid="stStatusWidget"], footer {{ display: none !important; }}
 /* keep the page steady while a reply is being generated (no fading of the previous screen) */
 [data-stale="true"] {{ opacity: 1 !important; transition: none !important; }}
 .block-container {{ max-width: 50rem; padding-top: 2.2rem; padding-bottom: 7rem; }}
-h1, h2, h3, .serif {{ font-family: 'Source Serif 4', Georgia, serif !important; font-weight: 400 !important; color: {P['ink']}; letter-spacing: -.01em; }}
+h1, h2, h3, .serif {{ font-family: 'Cinzel', 'Times New Roman', serif !important; font-weight: 500 !important; color: {P['ink']}; letter-spacing: .05em; }}
+h2::after {{ content: ""; display: block; height: 14px; margin-top: .45rem; width: 9rem; background: {KEY}; background-size: 14px 14px; opacity: .8; }}
+.greek {{ font-family: 'GFS Didot', 'Palatino Linotype', serif; }}
+
+/* ---------- sidebar: the stoa ---------- */
 [data-testid="stSidebar"] {{ background: {P['side']}; border-right: 1px solid {P['line']}; }}
-[data-testid="stSidebar"] [data-testid="stBaseButton-tertiary"] {{ justify-content: flex-start !important; text-align: left; padding: .32rem .6rem; border-radius: 8px; color: {P['ink']}; min-height: 0; }}
+[data-testid="stSidebar"] [data-testid="stBaseButton-tertiary"] {{ justify-content: flex-start !important; text-align: left; padding: .32rem .6rem; border-radius: 4px; color: {P['ink']}; min-height: 0; border-left: 2px solid transparent; transition: background .2s, border-color .2s; }}
 [data-testid="stSidebar"] [data-testid="stBaseButton-tertiary"] > div {{ justify-content: flex-start !important; width: 100%; }}
-[data-testid="stSidebar"] [data-testid="stBaseButton-tertiary"]:hover {{ background: {P['hover']}; color: {P['ink']}; }}
-[data-testid="stSidebar"] [data-testid="stBaseButton-tertiary"] p {{ text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .92rem; }}
+[data-testid="stSidebar"] [data-testid="stBaseButton-tertiary"]:hover {{ background: {P['hover']}; color: {P['ink']}; border-left-color: {P['gold']}; }}
+[data-testid="stSidebar"] [data-testid="stBaseButton-tertiary"] p {{ text-align: left; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: .95rem; }}
+[data-testid="stSidebar"] [data-testid="stBaseButton-tertiary"] [data-testid="stIconMaterial"] {{ color: {P['gold']}; }}
 [data-testid="stSidebar"] [data-testid="stVerticalBlock"] {{ gap: .1rem; }}
 [data-testid="stExpandSidebarButton"], [data-testid="stSidebarCollapseButton"] {{ visibility: visible !important; opacity: 1 !important; }}
-.brand {{ font-family: 'Source Serif 4', Georgia, serif; font-size: 1.35rem; padding: .2rem .6rem 1rem; color: {P['ink']}; }}
-.side-label {{ font-size: .75rem; color: {P['muted']}; padding: 1.1rem .6rem .1rem; line-height: 1.2; margin-bottom: .9rem; }}
-.greeting {{ font-family: 'Source Serif 4', Georgia, serif; font-weight: 300; font-size: 2.6rem; text-align: center; margin: 16vh 0 1.6rem; color: {P['ink']}; }}
-.greeting .spark, .thinking .spark {{ color: {P['clay']}; }}
-.sub {{ text-align:center; color: {P['muted']}; margin-top: -1rem; margin-bottom: 1.4rem; }}
-.user-row {{ display: flex; justify-content: flex-end; margin: 1.2rem 0 .6rem; }}
-.user-bubble {{ background: {P['bubble']}; color: {P['ink']}; border-radius: 16px; padding: .65rem 1rem; max-width: 85%; white-space: pre-wrap; line-height: 1.55; }}
-.chip {{ display: inline-block; background: {P['card']}; border: 1px solid {P['line']}; border-radius: 8px; padding: .2rem .55rem; margin: 0 .3rem .3rem 0; font-size: .8rem; color: {P['muted']}; }}
-.tool-line {{ color: {P['muted']}; font-size: .85rem; border-left: 2px solid {P['line']}; padding: .1rem .7rem; margin: .35rem 0; }}
-.thinking {{ color: {P['muted']}; font-size: .95rem; padding: .3rem 0; }}
-.wp-head {{ font-size: .85rem; line-height: 1.5; padding: 2px 2px 4px; color: {P['muted']}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
-.livedot {{ display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: #e5484d; margin-right: 6px;
-  animation: pulse 1.4s ease-in-out infinite; }}
-@keyframes pulse {{ 0%, 100% {{ opacity: 1; }} 50% {{ opacity: .3; }} }}
-.plan {{ border: 1px solid {P['line']}; border-radius: 12px; padding: .7rem .9rem; margin: .4rem 0 .8rem; }}
-.plan .phead {{ font-weight: 600; font-size: .9rem; margin-bottom: .35rem; }}
-.plan .pstep {{ font-size: .92rem; padding: .12rem 0; color: {P['muted']}; }}
-.plan .pstep span {{ display: inline-block; width: 1.3rem; }}
-.plan .pstep.done {{ color: {P['ink']}; }} .plan .pstep.done span {{ color: #3f9d5b; }}
-.plan .pstep.doing {{ color: {P['ink']}; font-weight: 600; }} .plan .pstep.doing span {{ color: {P['clay']}; }}
-.plan .pstep.skipped {{ text-decoration: line-through; }} .plan .pstep.blocked span {{ color: #c0392b; }}
-.thinking .spark {{ display: inline-block; animation: spin 2.4s linear infinite; margin-right: .4rem; }}
+.brand {{ font-family: 'Cinzel', serif; font-weight: 600; font-size: 1.3rem; letter-spacing: .12em; padding: .2rem .6rem .5rem; color: {P['ink']}; display: flex; align-items: center; gap: .55rem; }}
+.brand .temple {{ width: 1.45rem; height: 1.45rem; color: {P['gold']}; }}
+.key {{ height: 14px; background: {KEY}; background-size: 14px 14px; opacity: .75; margin: .1rem .6rem .8rem; }}
+.side-label {{ font-family: 'Cinzel', serif; font-size: .7rem; letter-spacing: .14em; text-transform: uppercase; color: {P['muted']}; padding: 1.1rem .6rem .1rem; line-height: 1.2; margin-bottom: .9rem; }}
+
+/* ---------- emblems & motion ---------- */
+.sun {{ width: 1em; height: 1em; vertical-align: -.12em; color: {P['gold']}; }}
+.spin .sun, .sun.spin {{ animation: spin 9s linear infinite; }}
+.thinking .sun {{ animation: spin 3s linear infinite; margin-right: .45rem; }}
 @keyframes spin {{ from {{ transform: rotate(0deg); }} to {{ transform: rotate(360deg); }} }}
-.conv-title {{ font-family: 'Source Serif 4', Georgia, serif; font-size: 1.15rem; color: {P['ink']}; padding-top: .35rem; }}
-[data-testid="stChatInput"] {{ border-radius: 20px !important; border: 1px solid {P['line']} !important; background: {P['card']} !important; box-shadow: 0 2px 10px {P['shadow']}; }}
+@keyframes rise {{ from {{ opacity: 0; transform: translateY(8px); }} to {{ opacity: 1; transform: none; }} }}
+@keyframes shimmer {{ from {{ background-position: 0% 50%; }} to {{ background-position: 200% 50%; }} }}
+@keyframes march {{ from {{ background-position: 0 0; }} to {{ background-position: 48px 0; }} }}
+@keyframes flame {{ 0%, 100% {{ transform: scale(1); box-shadow: 0 0 4px 1px {P['gold']}aa; }}
+  35% {{ transform: scale(1.25) translateY(-1px); box-shadow: 0 0 9px 3px {P['terra']}99; }}
+  70% {{ transform: scale(.9); box-shadow: 0 0 6px 2px {P['gold']}88; }} }}
+.user-row, .plan, [class*="st-key-bcard"], .st-key-approval, .greeting, .st-key-hero_box {{ animation: rise .5s ease-out both; }}
+@media (max-width: 640px) {{  /* phones (the Android app) */
+  .greeting {{ font-size: 1.7rem; margin-top: 9vh; }}
+  .greek-hello::before, .greek-hello::after {{ width: 1.6rem; margin: 0 .5rem; }}
+  header[data-testid="stHeader"] {{ background: {P['bg']}; box-shadow: 0 1px 0 {P['line']}; }}
+  .block-container {{ padding-left: 1rem; padding-right: 1rem; padding-top: 3.4rem; }}
+  .bsub {{ max-width: 15rem; }}
+}}
+@media (prefers-reduced-motion: reduce) {{ *, *::before, *::after {{ animation: none !important; transition: none !important; }} }}
+
+/* ---------- home ---------- */
+.greeting {{ font-family: 'Cinzel', serif; font-weight: 400; font-size: 2.4rem; letter-spacing: .04em; text-align: center; margin: 14vh 0 .4rem; color: {P['ink']}; }}
+.greeting .sun {{ color: {P['gold']}; margin-right: .2rem; }}
+.greeting .name {{ background: linear-gradient(90deg, {P['ink']} 0%, {P['gold']} 25%, {P['ink']} 50%, {P['gold']} 75%, {P['ink']} 100%);
+  background-size: 200% auto; -webkit-background-clip: text; background-clip: text; color: transparent; animation: shimmer 7s linear infinite; }}
+.greek-hello {{ text-align: center; color: {P['gold']}; font-size: 1.15rem; letter-spacing: .08em; margin-bottom: 1.3rem; }}
+.greek-hello::before, .greek-hello::after {{ content: ""; display: inline-block; width: 3.2rem; height: 14px; background: {KEY}; background-size: 14px 14px; vertical-align: middle; margin: 0 .8rem; opacity: .8; }}
+.sub {{ text-align:center; color: {P['muted']}; margin-top: -.6rem; margin-bottom: 1.4rem; font-style: italic; }}
+
+/* ---------- conversation ---------- */
+.user-row {{ display: flex; justify-content: flex-end; margin: 1.2rem 0 .6rem; }}
+.user-bubble {{ background: {P['bubble']}; color: {P['ink']}; border-radius: 4px 16px 4px 16px; padding: .65rem 1rem; max-width: 85%; white-space: pre-wrap; line-height: 1.55; border: 1px solid {P['line']}; border-right: 3px solid {P['aegean']}; }}
+.chip {{ display: inline-block; background: {P['card']}; border: 1px solid {P['line']}; border-radius: 4px; padding: .2rem .55rem; margin: 0 .3rem .3rem 0; font-size: .8rem; color: {P['muted']}; }}
+.tool-line {{ color: {P['muted']}; font-size: .85rem; border-left: 2px solid {P['gold']}; padding: .1rem .7rem; margin: .35rem 0; }}
+.thinking {{ color: {P['muted']}; font-size: 1rem; padding: .3rem 0 0; font-style: italic; }}
+.march {{ height: 12px; width: 12rem; margin: .35rem 0 .2rem; background: {KEY}; background-size: 12px 12px; opacity: .85; animation: march 1.6s linear infinite;
+  -webkit-mask-image: linear-gradient(90deg, transparent, #000 20%, #000 80%, transparent); mask-image: linear-gradient(90deg, transparent, #000 20%, #000 80%, transparent); }}
+.wp-head {{ font-size: .85rem; line-height: 1.5; padding: 2px 2px 4px; color: {P['muted']}; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }}
+.livedot {{ display: inline-block; width: 8px; height: 8px; border-radius: 50% 50% 50% 50% / 60% 60% 40% 40%; margin-right: 7px;
+  background: radial-gradient(circle at 50% 70%, #fff3c4 0%, {P['gold']} 45%, {P['terra']} 100%); animation: flame 1.3s ease-in-out infinite; }}
+.plan {{ border: 1px solid {P['line']}; border-top: none; border-radius: 0 0 8px 8px; padding: .7rem .9rem; margin: .4rem 0 .8rem; background: {P['card']}; position: relative; }}
+.plan::before {{ content: ""; position: absolute; left: -1px; right: -1px; top: -14px; height: 14px; background: {KEY}; background-size: 14px 14px; }}
+.plan .phead {{ font-family: 'Cinzel', serif; font-weight: 600; font-size: .85rem; letter-spacing: .08em; margin-bottom: .35rem; }}
+.plan .pstep {{ font-size: .98rem; padding: .12rem 0; color: {P['muted']}; }}
+.plan .pstep span {{ display: inline-block; width: 1.3rem; }}
+.plan .pstep.done {{ color: {P['ink']}; }} .plan .pstep.done span {{ color: {P['olive']}; }}
+.plan .pstep.doing {{ color: {P['ink']}; font-weight: 600; }} .plan .pstep.doing span {{ color: {P['gold']}; }}
+.plan .pstep.skipped {{ text-decoration: line-through; }} .plan .pstep.blocked span {{ color: {P['terra']}; }}
+.conv-title {{ font-family: 'Cinzel', serif; font-size: 1.1rem; letter-spacing: .05em; color: {P['ink']}; padding-top: .35rem; }}
+.conv-title::after {{ content: ""; display: block; height: 12px; width: 6rem; margin-top: .35rem; background: {KEY}; background-size: 12px 12px; opacity: .7; }}
+
+/* ---------- inputs & cards ---------- */
+[data-testid="stChatInput"] {{ border-radius: 8px !important; border: 1px solid {P['line']} !important; background: {P['card']} !important; box-shadow: 0 2px 12px {P['shadow']}; transition: border-color .25s, box-shadow .25s; }}
+[data-testid="stChatInput"]:focus-within {{ border-color: {P['gold']} !important; box-shadow: 0 0 0 3px {P['gold']}26, 0 2px 12px {P['shadow']}; }}
 [data-testid="stChatInput"] textarea {{ color: {P['ink']} !important; }}
-[data-testid="stBottom"] > div, [data-testid="stBottomBlockContainer"] {{ background: {P['bg']}; }}
+[data-testid="stBottom"] > div {{ background: linear-gradient(to bottom, transparent, {P['bg']} 40%); }}
+[data-testid="stBottomBlockContainer"] {{ background: transparent; }}
 [data-testid="stBottomBlockContainer"] {{ max-width: 50rem; }}
-.st-key-approval {{ background: {P['card']}; border: 1px solid {P['clay']}66; border-radius: 14px; padding: 1rem 1.1rem; }}
-.st-key-hero_box {{ max-width: 42rem; margin: 0 auto; }}
-.st-key-chips button {{ border-radius: 10px; border: 1px solid {P['line']}; background: {P['card']}; color: {P['muted']}; font-size: .85rem; }}
-[data-testid="stExpander"] details {{ border: 1px solid {P['line']}; border-radius: 10px; background: {P['card']}; }}
+[data-testid="stBaseButton-secondary"] {{ transition: border-color .2s, color .2s; }}
+[data-testid="stBaseButton-secondary"]:hover {{ border-color: {P['gold']} !important; color: {P['ink']} !important; }}
+.st-key-approval {{ background: {P['card']}; border: 1px solid {P['gold']}88; border-top: 3px solid {P['gold']}; border-radius: 6px; padding: 1rem 1.1rem; box-shadow: 0 4px 18px {P['shadow']}; }}
+.st-key-hero_box {{ max-width: 42rem; margin: 0 auto; animation-delay: .1s; }}
+.st-key-chips button {{ border-radius: 4px; border: 1px solid {P['line']}; background: {P['card']}; color: {P['muted']}; font-size: .9rem; }}
+.st-key-chips button:hover {{ border-color: {P['gold']}; color: {P['ink']}; }}
+[data-testid="stExpander"] details {{ border: 1px solid {P['line']}; border-left: 3px solid {P['gold']}66; border-radius: 4px; background: {P['card']}; }}
+[data-testid="stExpander"] summary [data-testid="stIconMaterial"], [data-testid="stMarkdownContainer"] [data-testid="stIconMaterial"] {{ color: {P['gold']}; }}
 .card-muted {{ color: {P['muted']}; font-size: .85rem; }}
-[class*="st-key-bcard"] {{ background: {P['card']}; border: 1px solid {P['line']}; border-radius: 20px; padding: 1rem 1.1rem .9rem; margin: .5rem 0 .8rem; }}
-[class*="st-key-bcard"] img {{ border-radius: 12px; border: 1px solid {P['line']}; }}
+[class*="st-key-bcard"] {{ background: {P['card']}; border: 1px solid {P['line']}; border-radius: 8px; padding: 1rem 1.1rem .9rem; margin: .5rem 0 .8rem; box-shadow: 0 3px 14px {P['shadow']}; }}
+[class*="st-key-bcard"] img {{ border-radius: 4px; border: 1px solid {P['line']}; }}
 .bhead {{ display: flex; align-items: center; gap: .8rem; }}
-.bicon {{ width: 2.6rem; height: 2.6rem; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 1.15rem; flex: none; }}
-.bicon.done {{ background: #1f3d2a; color: #5fd38a; }} .bicon.live {{ background: {P['clay']}33; color: {P['clay']}; }}
-.bicon.wait {{ background: #4a3a1a; color: #f0b54a; }} .bicon.error {{ background: #4a1f22; color: #f2777a; font-weight: 700; }}
-.bicon.live span {{ display: inline-block; animation: spin 2.4s linear infinite; }}
-.btitle {{ font-weight: 600; color: {P['ink']}; line-height: 1.2; }}
-.bsub {{ color: {P['muted']}; font-size: .88rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 36rem; }}
-.bstep {{ color: {P['muted']}; font-size: .85rem; padding: .15rem 0; }}
+.bicon {{ width: 2.6rem; height: 2.6rem; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 1.15rem; flex: none; border: 1px solid currentColor; }}
+.bicon.done {{ background: {P['olive']}22; color: {P['olive']}; }} .bicon.live {{ background: {P['gold']}22; color: {P['gold']}; }}
+.bicon.wait {{ background: {P['aegean']}22; color: {P['aegean']}; }} .bicon.error {{ background: {P['terra']}22; color: {P['terra']}; font-weight: 700; }}
+.bicon.live .sun {{ width: 1.3rem; height: 1.3rem; animation: spin 3s linear infinite; }}
+.btitle {{ font-family: 'Cinzel', serif; font-weight: 600; letter-spacing: .06em; color: {P['ink']}; line-height: 1.2; }}
+.bsub {{ color: {P['muted']}; font-size: .9rem; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 36rem; }}
+.bstep {{ color: {P['muted']}; font-size: .88rem; padding: .15rem 0; }}
 </style>
 """, unsafe_allow_html=True)
 
@@ -202,7 +310,7 @@ def go(page: str):
 def new_chat(space_id: str | None = None):
     ss.conv = store.new_conversation(space_id=space_id)
     ss.page = "chat"
-    st.query_params.clear()
+    st.query_params.pop("s", None)  # keep ?key= so a reload on the phone stays signed in
 
 
 def open_conv(cid: str):
@@ -227,21 +335,22 @@ def identity_name() -> str:
 
 
 NAV = [
-    ("chats", "Chats", ":material/forum:"),
-    ("spaces", "Spaces", ":material/folder_open:"),
-    ("knowledge", "Knowledge", ":material/description:"),
-    ("trackers", "Trackers", ":material/monitoring:"),
-    ("tasks", "Tasks", ":material/schedule:"),
-    ("inbox", "Inbox", ":material/notifications:"),
-    ("activity", "Activity", ":material/history:"),
-    ("customize", "Memory & skills", ":material/psychology:"),
+    ("chats", "Chats", ":material/forum:"),                     # the agora
+    ("spaces", "Spaces", ":material/account_balance:"),         # temples
+    ("knowledge", "Knowledge", ":material/local_library:"),     # the library of Alexandria
+    ("trackers", "Trackers", ":material/stadium:"),             # the stadion
+    ("tasks", "Tasks", ":material/hourglass_top:"),             # Chronos
+    ("inbox", "Inbox", ":material/local_post_office:"),         # Hermes, the messenger
+    ("activity", "Activity", ":material/history_edu:"),         # the chronicle
+    ("customize", "Memory & skills", ":material/psychology:"),  # Ψ, psyche
     ("connectors", "Connectors", ":material/hub:"),
-    ("settings", "Settings", ":material/settings:"),
+    ("settings", "Settings", ":material/tune:"),
 ]
 
 with st.sidebar:
-    st.markdown(f'<div class="brand">✻ {html.escape(identity_name())}</div>', unsafe_allow_html=True)
-    st.button("New chat", icon=":material/add_circle:", on_click=new_chat, type="tertiary", width="stretch")
+    st.markdown(f'<div class="brand">{TEMPLE}{html.escape(identity_name())}</div><div class="key"></div>',
+                unsafe_allow_html=True)
+    st.button("New chat", icon=":material/edit_note:", on_click=new_chat, type="tertiary", width="stretch")
     unread = store.unread_count()
     for key, label, icon in NAV:
         if key == "inbox" and unread:
@@ -249,12 +358,12 @@ with st.sidebar:
         st.button(label, icon=icon, key=f"nav_{key}", on_click=go, args=(key,), type="tertiary", width="stretch")
     recent = store.list_conversations(limit=40)
     busy = {r.conv["id"]: r.status for r in [runner.get(c["id"]) for c in recent] if r}
-    mark = lambda c: {"running": "✻ ", "waiting": "⏸ ", "approval": "✋ "}.get(busy.get(c["id"]), "") + (c["title"] or "Untitled")  # noqa: E731
+    mark = lambda c: {"running": "☀ ", "waiting": "⏸ ", "approval": "✋ "}.get(busy.get(c["id"]), "") + (c["title"] or "Untitled")  # noqa: E731
     live = runner.active()
     if live:
         st.markdown(f'<div class="side-label">Working now · {len(live)}</div>', unsafe_allow_html=True)
         for r in live:
-            st.button(("⏸ " if r.status == "waiting" else "✻ ") + (r.conv.get("title") or "Task"), key=f"run_{r.conv['id']}", on_click=open_conv,
+            st.button(("⏸ " if r.status == "waiting" else "☀ ") + (r.conv.get("title") or "Task"), key=f"run_{r.conv['id']}", on_click=open_conv,
                       args=(r.conv["id"],), type="tertiary", width="stretch")
     starred = [c for c in recent if c.get("pinned")]
     if starred:
@@ -268,11 +377,12 @@ with st.sidebar:
                   type="tertiary", width="stretch")
     # highlight current page / conversation
     active_key = f"c_{ss.conv['id']}" if ss.page == "chat" else f"nav_{ss.page}"
-    st.markdown(f"<style>.st-key-{active_key} button {{ background:{P['active']} !important; }}</style>",
+    st.markdown(f"<style>.st-key-{active_key} button {{ background:{P['active']} !important; "
+                f"border-left-color:{P['gold']} !important; }}</style>",
                 unsafe_allow_html=True)
     st.markdown('<div class="side-label">&nbsp;</div>', unsafe_allow_html=True)
-    st.button("Dark mode" if THEME == "light" else "Light mode", key="theme_toggle", on_click=toggle_theme,
-              icon=":material/dark_mode:" if THEME == "light" else ":material/light_mode:", type="tertiary",
+    st.button("Night · Nyx" if THEME == "light" else "Day · Helios", key="theme_toggle", on_click=toggle_theme,
+              icon=":material/nights_stay:" if THEME == "light" else ":material/wb_sunny:", type="tertiary",
               width="stretch")
     if S["backend"] == "openclaw":
         st.caption(f"🦞 OpenClaw · {S['openclaw']['gateway_url']}")
@@ -290,9 +400,14 @@ SUGGESTIONS = [
 ]
 
 
-def greeting() -> str:
+def greeting() -> tuple[str, str]:
+    """(English, Greek) for the time of day."""
     h = dt.datetime.now().hour
-    return "Good morning" if h < 12 else "Good afternoon" if h < 18 else "Good evening"
+    if h < 12:
+        return "Good morning", "Καλημέρα"
+    if h < 18:
+        return "Good afternoon", "Καλό απόγευμα"
+    return "Good evening", "Καλησπέρα"
 
 
 BROWSER_TOOLS = {"browser_open", "browser_click", "browser_type", "browser_scroll", "browser_back", "browser_read",
@@ -355,7 +470,7 @@ def take_control(cid: str, url: str = ""):
 def control_note(cid: str):
     state = CONTROL.get(cid, "")
     if state == "opening":
-        st.caption("✻ Opening the browser window on your screen…")
+        st.caption("☀ Opening the browser window on your screen…")
     elif state == "open":
         st.caption("The browser window is open on your screen (check the taskbar). Log in or take over there, "
                    "then tell the agent “done”.")
@@ -376,7 +491,7 @@ def browser_card(steps: list, state: str, key: str, cid: str = ""):
             ss[f"frame_{cid}"] = frame
         frame = frame or ss.get(f"frame_{cid}")
         url = (frame or {}).get("url") or url
-    icon = {"live": "<span>✻</span>", "done": "✓", "wait": "✋", "error": "!"}[state]
+    icon = {"live": SUN, "done": "✓", "wait": "✋", "error": "!"}[state]
     status = {"live": "Working", "done": "Completed", "wait": "Needs approval", "error": "Failed"}[state]
     with st.container(key=f"bcard_{key}"):
         st.markdown(f'<div class="bhead"><div class="bicon {state}">{icon}</div><div>'
@@ -411,10 +526,13 @@ PLAN_ICON = {"done": "✓", "doing": "●", "todo": "○", "skipped": "–", "bl
 
 
 def plan_card(steps: list, live: bool):
+    # models sometimes send plain strings instead of {text, status}
+    steps = [x if isinstance(x, dict) else {"text": str(x), "status": "todo"} for x in steps or []]
     done = sum(1 for x in steps if x.get("status") == "done")
     rows = "".join(f'<div class="pstep {html.escape(x.get("status", "todo"))}"><span>{PLAN_ICON.get(x.get("status"), "○")}'
                    f'</span>{html.escape(str(x.get("text", "")))}</div>' for x in steps)
-    st.markdown(f'<div class="plan"><div class="phead">{"✻ " if live else ""}Plan · {done}/{len(steps)} done</div>'
+    spinner = f'<span class="spin">{SUN}</span> ' if live else ""
+    st.markdown(f'<div class="plan"><div class="phead">{spinner}Plan · {done}/{len(steps)} done</div>'
                 f'{rows}</div>', unsafe_allow_html=True)
 
 
@@ -483,7 +601,7 @@ def render_messages(conv: dict, msgs: list | None = None, running: bool = False)
                     status = " · declined"
                 if not res and running:
                     status = " · running"
-                with st.expander(f"⚙️ {name}{status}"):
+                with st.expander(f"{name}{status}", icon=":material/construction:"):
                     st.code(call["function"].get("arguments") or "{}", language="json")
                     if res:
                         st.text(res["content"][:4000])
@@ -563,7 +681,7 @@ def live_view(cid: str):
         st.markdown(r.buf + " ▌")
     else:
         note = html.escape(r.note) if r.note else "Working…"
-        st.markdown(f'<div class="thinking"><span class="spark">✻</span>{note}</div>', unsafe_allow_html=True)
+        st.markdown(f'<div class="thinking">{SUN}{note}</div><div class="march"></div>', unsafe_allow_html=True)
     c1, c2 = st.columns([6, 1], vertical_alignment="center")
     c1.caption(f"Running in the background · {r.steps} steps · {_elapsed(time.time() - r.started)} — you can "
                "leave this page; the Inbox tells you when it's done or needs you.")
@@ -624,10 +742,12 @@ def page_chat():
 
     if not conv["messages"]:
         name = S.get("user_name") or ""
-        st.markdown(f'<div class="greeting"><span class="spark">✻</span> {greeting()}'
-                    f'{", " + html.escape(name) if name else ""}</div>', unsafe_allow_html=True)
+        en, gr = greeting()
+        st.markdown(f'<div class="greeting"><span class="spin">{SUN}</span> {en}'
+                    f'{", " if name else ""}<span class="name">{html.escape(name)}</span></div>'
+                    f'<div class="greek-hello greek">{gr}</div>', unsafe_allow_html=True)
         if space:
-            st.markdown(f'<div class="sub">in {space.get("emoji", "📁")} {html.escape(space["name"])}</div>',
+            st.markdown(f'<div class="sub">in {space.get("emoji", "🏛️")} {html.escape(space["name"])}</div>',
                         unsafe_allow_html=True)
         with st.container(key="hero_box"):
             val = st.chat_input("How can I help you today?", key="hero", **CHAT_KW)
@@ -641,7 +761,7 @@ def page_chat():
 
     # header
     h1, h2 = st.columns([10, 1])
-    badge = f"{space.get('emoji', '📁')} {html.escape(space['name'])} / " if space else ""
+    badge = f"{space.get('emoji', '🏛️')} {html.escape(space['name'])} / " if space else ""
     h1.markdown(f'<div class="conv-title">{badge}{html.escape(conv["title"])}</div>', unsafe_allow_html=True)
     with h2.popover("", icon=":material/more_horiz:"):
         if conv.get("archived"):
@@ -817,12 +937,12 @@ def page_spaces():
         if st.button("← All spaces", type="tertiary"):
             del ss.open_space
             st.rerun()
-        st.markdown(f"### {sp.get('emoji', '📁')} {sp['name']}")
+        st.markdown(f"### {sp.get('emoji', '🏛️')} {sp['name']}")
         st.button("New chat in this space", icon=":material/add:", type="primary", on_click=new_chat, args=(sp["id"],))
         with st.expander("Instructions", expanded=not sp.get("instructions")):
             with st.form("sp_edit"):
                 sp["name"] = st.text_input("Name", sp["name"])
-                sp["emoji"] = st.text_input("Emoji", sp.get("emoji", "📁"))
+                sp["emoji"] = st.text_input("Emoji", sp.get("emoji", "🏛️"))
                 sp["instructions"] = st.text_area("Instructions for the agent in this space", sp.get("instructions", ""), height=180)
                 c1, c2 = st.columns(2)
                 if c1.form_submit_button("Save"):
@@ -845,16 +965,16 @@ def page_spaces():
     cols = st.columns(2)
     for i, sp in enumerate(spaces):
         with cols[i % 2].container(border=True):
-            st.markdown(f"**{sp.get('emoji', '📁')} {sp['name']}**")
+            st.markdown(f"**{sp.get('emoji', '🏛️')} {sp['name']}**")
             st.caption((sp.get("instructions") or "No instructions")[:120])
             n = len(store.list_conversations(space_id=sp["id"]))
             if st.button(f"Open · {n} chats", key=f"osp_{sp['id']}"):
                 ss.open_space = sp["id"]
                 st.rerun()
-    with st.expander("➕ New space", expanded=not spaces):
+    with st.expander("New space", expanded=not spaces, icon=":material/add:"):
         with st.form("new_space", clear_on_submit=True):
             name = st.text_input("Name", placeholder="Job hunt 2027")
-            emoji = st.text_input("Emoji", "💼")
+            emoji = st.text_input("Emoji", "🏛️")
             ins = st.text_area("Instructions", placeholder="I'm applying for senior backend roles in Berlin. "
                                                            "Track every application in the 'job applications' tracker.")
             if st.form_submit_button("Create", type="primary") and name:
@@ -888,7 +1008,7 @@ def page_knowledge():
     st.markdown(f"#### Documents · {len(docs)}")
     for d in docs:
         c1, c2, c3 = st.columns([6, 3, 1])
-        c1.markdown(f"📄 **{d['name']}**  \n<span class='card-muted'>{html.escape(d['source'])}</span>",
+        c1.markdown(f":material/article: **{d['name']}**  \n<span class='card-muted'>{html.escape(d['source'])}</span>",
                     unsafe_allow_html=True)
         c2.caption(f"{d['chars']:,} chars · {d['chunks']} chunks")
         if c3.button("", icon=":material/delete:", key="del_" + d["name"], type="tertiary"):
@@ -923,7 +1043,7 @@ def page_trackers():
             if c2.button("Delete", key=f"dl_{t['slug']}"):
                 trackers.delete(t["name"])
                 st.rerun()
-    with st.expander("➕ New tracker", expanded=not trackers.list_trackers()):
+    with st.expander("New tracker", expanded=not trackers.list_trackers(), icon=":material/add:"):
         with st.form("new_tracker", clear_on_submit=True):
             name = st.text_input("Name", placeholder="job applications")
             cols = st.text_input("Columns (comma separated)", placeholder="company, role, status, link")
@@ -959,7 +1079,7 @@ def page_tasks():
             if t.get("last_result"):
                 with st.expander("Last result"):
                     st.markdown(t["last_result"])
-    with st.expander("➕ New task", expanded=not scheduler.list_tasks()):
+    with st.expander("New task", expanded=not scheduler.list_tasks(), icon=":material/add:"):
         with st.form("new_task", clear_on_submit=True):
             name = st.text_input("Name", placeholder="New backend jobs")
             prompt = st.text_area("What should it do?", placeholder="Check my job feeds for new senior backend roles in "
@@ -1005,7 +1125,7 @@ def page_inbox():
         st.rerun()
     if not items:
         st.caption("Nothing yet. Background tasks report here when something changes or needs your approval.")
-    icon = {"approval": "✋", "update": "✨", "error": "⚠️", "info": "ℹ️"}
+    icon = {"approval": "✋", "update": "☀", "error": "⚠️", "info": "ℹ️"}
     for it in items[:100]:
         with st.container(border=True):
             weight = "**" if not it["read"] else ""
@@ -1067,7 +1187,7 @@ def page_customize():
                 st.markdown(p.read_text("utf-8"))
     with tabs[6]:
         for s in workspace.list_skills():
-            with st.expander(f"🧩 {s.name} — {s.description}"):
+            with st.expander(f"{s.name} — {s.description}", icon=":material/auto_stories:"):
                 new = st.text_area("SKILL.md", s.path.read_text("utf-8"), height=300, key="sk_" + s.name)
                 c1, c2, _ = st.columns([1, 1, 4])
                 if c1.button("Save", key="sks_" + s.name):
@@ -1087,10 +1207,84 @@ def page_customize():
 
 
 # ============================================================================ connectors
+SSO_ICONS = {"google": ":material/mail:", "microsoft": ":material/window:", "github": ":material/code:"}
+
+
+@st.fragment(run_every=2)
+def sign_in_progress(prov: str):
+    """Live status of a sign-in running in the browser; reruns the page once it finishes."""
+    pend = accounts.pending(prov)
+    if not pend:
+        return
+    label = accounts.PROVIDERS[prov]["label"]
+    if pend["status"] == "waiting":
+        if pend.get("user_code"):
+            st.info(f"On **{pend['verify_url']}** enter the code", icon=":material/key:")
+            st.code(pend["user_code"], language=None)
+        else:
+            st.info(f"☀ {pend.get('message') or 'Waiting for your browser…'}", icon=":material/open_in_new:")
+            if pend.get("auth_url"):
+                st.link_button(f"Didn't open? Sign in with {label}", pend["auth_url"])
+        if st.button("Cancel", key=f"cancel_{prov}"):
+            accounts.clear_pending(prov)
+            st.rerun()
+    else:
+        accounts.clear_pending(prov)
+        (st.toast if pend["status"] == "done" else st.error)(pend["message"])
+        st.rerun(scope="app")
+
+
+def sso_accounts():
+    """Settings for "Sign in with Google / Microsoft / GitHub"."""
+    here = remote.classify(remote.peer_ip()) == "local"
+    st.markdown("#### Sign-in accounts")
+    st.caption("Sign in once with your provider's own page — the harness never sees your password, tokens are "
+               "encrypted for your Windows user, and you can sign out any time.")
+    for prov, info in accounts.PROVIDERS.items():
+        with st.container(border=True):
+            left, right = st.columns([3, 2], vertical_alignment="center")
+            left.markdown(f"**{info['label']}**  \n<span class='card-muted'>{info['uses']}</span>",
+                          unsafe_allow_html=True)
+            acct = accounts.account(prov)
+            with right:
+                if acct:
+                    st.success(acct["email"] or "Signed in", icon=":material/verified_user:")
+                    if st.button("Sign out", key=f"so_{prov}", width="stretch"):
+                        accounts.sign_out(prov)
+                        st.rerun()
+                elif accounts.pending(prov):
+                    sign_in_progress(prov)
+                elif accounts.configured(prov):
+                    if st.button(f"Sign in with {info['label']}", key=f"si_{prov}", type="primary",
+                                 icon=SSO_ICONS[prov], width="stretch", disabled=not here,
+                                 help=None if here else "Sign in on the PC itself (the sign-in page opens there)."):
+                        try:
+                            accounts.start_sign_in(prov)
+                        except RuntimeError as e:
+                            st.error(str(e))
+                        st.rerun()
+                else:
+                    st.caption("One-time setup needed (about 3 minutes) — open *Setup* below.")
+            app_cfg = accounts.app(prov)
+            with st.expander("Setup" if not accounts.configured(prov) else "Sign-in app",
+                             expanded=False):
+                for i, step in enumerate(info["setup"], 1):
+                    st.markdown(f"{i}. {step}")
+                with st.form(f"app_{prov}"):
+                    cid = st.text_input("Client ID", value=app_cfg.get("client_id", ""))
+                    sec = (st.text_input("Client secret", value=app_cfg.get("client_secret", ""), type="password")
+                           if info["needs_secret"] else "")
+                    if st.form_submit_button("Save", disabled=not here):
+                        accounts.set_app(prov, cid, sec)
+                        st.rerun()
+
+
 def page_connectors():
     st.markdown("## Connectors")
     st.caption("You choose what the agent can reach; switch any connector off to revoke it. Keys stay on this "
                "computer and are never shown to the model. Actions marked ✋ ask for approval first.")
+    sso_accounts()
+    st.markdown("#### Connectors")
     for key, cls in REGISTRY.items():
         cfg = S["connectors"].setdefault(key, {"enabled": False})
         inst = cls(cfg)
@@ -1105,6 +1299,32 @@ def page_connectors():
             sens = inst.sensitive_tools()
             st.caption("Tools: " + ", ".join(f"`{s['function']['name']}`{' ✋' if s['function']['name'] in sens else ''}"
                                             for s, _ in inst.tools()))
+            using = inst.sign_in() if cls.sso else ""
+            if cls.sso:
+                labels = {p: f"Sign in with {accounts.PROVIDERS[p]['label']}" for p in cls.sso}
+                labels["manual"] = "Password / key instead"
+                opts = list(labels)
+                has_creds = any(cfg.get(f["name"]) for f in cls.fields)
+                cur = cfg.get("sign_in") or using or ("manual" if has_creds else opts[0])
+                choice = st.radio("Connect with", opts, index=opts.index(cur) if cur in opts else 0,
+                                  format_func=labels.get, horizontal=True, key="sso_" + key)
+                if choice != cur:
+                    cfg["sign_in"] = choice
+                    persist()
+                    st.rerun()
+                if choice != "manual":
+                    acct = accounts.account(choice)
+                    if acct:
+                        st.caption(f":material/verified_user: Using **{acct['email'] or accounts.PROVIDERS[choice]['label']}**")
+                    else:
+                        st.caption(f":material/arrow_upward: Sign in with {accounts.PROVIDERS[choice]['label']} in "
+                                   "*Sign-in accounts* above.")
+                    if st.button("Test", key="sso_test_" + key):
+                        try:
+                            st.info(inst.test())
+                        except Exception as e:
+                            st.error(f"{type(e).__name__}: {e}")
+                    continue
             if not cls.fields:
                 continue
             with st.expander("Configure", expanded=enabled and any(not cfg.get(f["name"]) for f in cls.fields)):
@@ -1145,10 +1365,69 @@ def fill_profile_from_resume(prof: dict) -> str:
     return f"Filled from {path.name}: {', '.join(filled)}" if filled else "Nothing new found in the resume."
 
 
+def phone_settings():
+    """Settings → Phone app: remote access over Tailscale for the Android app."""
+    r = remote.settings_block(S)
+    here = remote.classify(remote.peer_ip()) == "local"
+    st.markdown("Use the harness from your Android phone. It keeps running on this PC — your phone opens it over "
+                "**Tailscale**, a free private network between your own devices, so nothing is exposed to your "
+                "Wi-Fi or the internet. Anyone else also needs the access key below.")
+    ts = remote.tailscale_status()
+    ip = remote.tailscale_ip()
+    port = int(_stconfig.get_option("server.port") or 8501)
+    if ts == "connected":
+        st.success(f"Tailscale is connected on this PC · {ip}", icon=":material/check_circle:")
+    elif ts == "not-connected":
+        st.warning("Tailscale is installed but not signed in. Open Tailscale from the taskbar and sign in.",
+                   icon=":material/warning:")
+    else:
+        st.info("**Step 1 — install Tailscale** on this PC (tailscale.com/download) and on your phone (Play Store), "
+                "and sign in to the same account on both.", icon=":material/info:")
+
+    on = st.toggle("Allow the phone app to connect", value=bool(r["enabled"]), disabled=not here,
+                   help="Only changeable on this PC.")
+    if on != bool(r["enabled"]):
+        r["enabled"] = on
+        save_settings(S)
+        st.rerun()
+    bound = _stconfig.get_option("server.address") or ""
+    if r["enabled"] and bound in ("127.0.0.1", "localhost"):
+        st.warning("Restart the harness (`.\\run.ps1`) so it starts listening for your phone. Until then it only "
+                   "accepts this PC.", icon=":material/restart_alt:")
+    if not r["enabled"]:
+        return
+
+    if ip:
+        c1, c2 = st.columns(2)
+        with c1:
+            st.markdown("**Step 2 — get the app.** On your phone, open this link in Chrome (Tailscale on), then "
+                        "come back here and download the APK:")
+            st.code(remote.browser_link(ip, port, r["key"]), language=None)
+            if remote.APK_PATH.exists():
+                st.download_button("Download the Android app (APK)", remote.APK_PATH.read_bytes(),
+                                   "nova-harness.apk", "application/vnd.android.package-archive",
+                                   icon=":material/android:", width="stretch")
+            else:
+                st.caption("The APK hasn't been built yet.")
+        with c2:
+            st.markdown("**Step 3 — connect the app.** Scan this with your phone's camera and choose the app:")
+            st.markdown(f'<div style="max-width:240px">{remote.qr_svg(remote.app_link(ip, port, r["key"]))}</div>',
+                        unsafe_allow_html=True)
+            st.caption("Or paste the link from step 2 into the app.")
+    if here and st.button("Change the access key", icon=":material/key:",
+                          help="Signs the phone out; scan the new QR code to connect again"):
+        r["key"] = remote.new_key()
+        save_settings(S)
+        st.rerun()
+
+
 def page_settings():
     st.markdown("## Settings")
-    t_prof, t_job, t_models, t_oc, t_agent, t_appr, t_db = st.tabs(
-        ["Profile", "Job profile", "Models & API keys", "OpenClaw", "Agent", "Approvals", "Database"])
+    t_prof, t_job, t_models, t_oc, t_agent, t_appr, t_phone, t_db = st.tabs(
+        ["Profile", "Job profile", "Models & API keys", "OpenClaw", "Agent", "Approvals", "Phone app", "Database"])
+
+    with t_phone:
+        phone_settings()
 
     with t_job:
         job = S.setdefault("job", {"profile": {}, "rules": DEFAULT_JOB_RULES})

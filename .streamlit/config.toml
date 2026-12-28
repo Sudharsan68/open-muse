@@ -1,9 +1,16 @@
 [theme]
+# Greek theme: Aegean blue on marble with gold leaf (app.py switches to the Nyx night palette at runtime)
 base = "light"
-primaryColor = "#C96442"
-backgroundColor = "#FAF9F5"
-secondaryBackgroundColor = "#F0EEE6"
-textColor = "#1F1E1D"
+primaryColor = "#1D4E89"
+backgroundColor = "#F7F4EC"
+secondaryBackgroundColor = "#EEE8DA"
+textColor = "#1B2433"
+borderColor = "#DDD4C1"
+linkColor = "#1D4E89"
+font = "'EB Garamond':https://fonts.googleapis.com/css2?family=EB+Garamond:wght@400;500;600;700&display=swap"
+headingFont = "Cinzel:https://fonts.googleapis.com/css2?family=Cinzel:wght@400;500;600;700&display=swap"
+baseFontSize = 17
+baseRadius = "6px"
 
 [client]
 toolbarMode = "viewer"

@@ -46,6 +46,7 @@ DEFAULT_SETTINGS = {
     "active_model_id": None,
     "fast_model_id": None,  # optional cheaper model for titles, memory extraction and other small jobs
     "models": [],  # {id, name, base_url, api_key, model, temperature}
+    "remote": {"enabled": False, "key": ""},  # phone app over Tailscale (core/remote.py)
     "openclaw": {
         "gateway_url": "http://127.0.0.1:18789",
         "token": "",

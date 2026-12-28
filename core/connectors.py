@@ -45,12 +45,26 @@ class Connector:
     fields: list[dict] = []
     # tool names that act on the outside world and so need the user's approval
     sensitive: set[str] = set()
+    # providers this connector can use instead of its fields ("Sign in with …", see core/accounts.py)
+    sso: list[str] = []
 
     def __init__(self, cfg: dict):
         self.cfg = cfg or {}
 
     def sensitive_tools(self) -> set[str]:
         return set(self.sensitive)
+
+    def sign_in(self) -> str:
+        """The provider this connector signs in with, or "" to use its fields (password / token / URL).
+        cfg["sign_in"] picks one explicitly ("manual" = fields); otherwise the first signed-in provider."""
+        from . import accounts
+
+        choice = self.cfg.get("sign_in", "")
+        if choice == "manual":
+            return ""
+        if choice in self.sso:
+            return choice
+        return next((p for p in self.sso if accounts.account(p)), "")
 
     def tools(self) -> list[tuple[dict, Callable[..., str]]]:
         return []
@@ -102,14 +116,20 @@ class TavilyConnector(Connector):
 class GitHubConnector(Connector):
     key = "github"
     label = "GitHub"
-    description = "Search repos/issues and read files with a personal access token."
+    description = "Search repos/issues and read files. Sign in with GitHub, or paste a personal access token."
     icon = "🐙"
     fields = [{"name": "token", "label": "Personal access token", "type": "secret"}]
+    sso = ["github"]
+
+    def _token(self) -> str:
+        from . import accounts
+
+        return accounts.token("github") if self.sign_in() else self.cfg.get("token", "")
 
     def _get(self, path: str, **params) -> Any:
         h = {**UA, "Accept": "application/vnd.github+json"}
-        if self.cfg.get("token"):
-            h["Authorization"] = f"Bearer {self.cfg['token']}"
+        if tok := self._token():
+            h["Authorization"] = f"Bearer {tok}"
         r = requests.get(f"https://api.github.com{path}", headers=h, params=params, timeout=TIMEOUT)
         r.raise_for_status()
         return r.json()
@@ -143,7 +163,7 @@ class GitHubConnector(Connector):
         ]
 
     def test(self):
-        return "Authenticated as " + self._get("/user")["login"] if self.cfg.get("token") else "No token set"
+        return "Authenticated as " + self._get("/user")["login"] if self._token() else "Not signed in"
 
 
 # ------------------------------------------------------------------ notion
@@ -304,7 +324,7 @@ class HTTPConnector(Connector):
 class EmailConnector(Connector):
     key = "email"
     label = "Email"
-    description = "Read your inbox (IMAP) and send email (SMTP). For Gmail use an App Password."
+    description = "Read your inbox and send email. Sign in with Google or Microsoft — or use IMAP/SMTP with an app password."
     icon = "✉️"
     fields = [
         {"name": "address", "label": "Email address", "type": "text"},
@@ -314,14 +334,49 @@ class EmailConnector(Connector):
         {"name": "smtp_port", "label": "SMTP port (587)", "type": "text"},
     ]
     sensitive = {"email_send"}
+    sso = ["google", "microsoft"]
+
+    def _sso(self) -> tuple[str, str, dict] | None:
+        """(address, access token, hosts) when signed in with a provider, else None."""
+        from . import accounts
+
+        if not (prov := self.sign_in()):
+            return None
+        tok = accounts.token(prov)
+        addr = (accounts.account(prov) or {}).get("email") or self.cfg.get("address", "")
+        return addr, tok, accounts.MAIL_HOSTS[prov]
+
+    def _address(self) -> str:
+        sso = self._sso()
+        return sso[0] if sso else self.cfg["address"]
 
     def _imap(self):
         import imaplib
 
-        m = imaplib.IMAP4_SSL(self.cfg.get("imap_host") or "imap.gmail.com")
-        m.login(self.cfg["address"], self.cfg["password"])
+        from .accounts import xoauth2
+
+        if sso := self._sso():
+            addr, tok, hosts = sso
+            m = imaplib.IMAP4_SSL(hosts["imap"])
+            m.authenticate("XOAUTH2", lambda _: xoauth2(addr, tok).encode())
+        else:
+            m = imaplib.IMAP4_SSL(self.cfg.get("imap_host") or "imap.gmail.com")
+            m.login(self.cfg["address"], self.cfg["password"])
         m.select("INBOX", readonly=True)
         return m
+
+    def _smtp_login(self, s) -> None:
+        import base64
+
+        from .accounts import xoauth2
+
+        if sso := self._sso():
+            addr, tok, _ = sso
+            code, resp = s.docmd("AUTH", "XOAUTH2 " + base64.b64encode(xoauth2(addr, tok).encode()).decode())
+            if code != 235:
+                raise RuntimeError(f"The mail server refused the sign-in ({code}): {resp.decode(errors='replace')}")
+        else:
+            s.login(self.cfg["address"], self.cfg["password"])
 
     @staticmethod
     def _hdr(value) -> str:
@@ -382,7 +437,7 @@ class EmailConnector(Connector):
         from .web import resolve_document
 
         msg = EmailMessage()
-        msg["From"], msg["To"], msg["Subject"] = self.cfg["address"], to, subject
+        msg["From"], msg["To"], msg["Subject"] = self._address(), to, subject
         msg.set_content(body)
         names = []
         for a in attachments or []:
@@ -390,10 +445,14 @@ class EmailConnector(Connector):
             ctype = (mimetypes.guess_type(path.name)[0] or "application/octet-stream").split("/")
             msg.add_attachment(path.read_bytes(), maintype=ctype[0], subtype=ctype[1], filename=path.name)
             names.append(path.name)
-        with smtplib.SMTP(self.cfg.get("smtp_host") or "smtp.gmail.com", int(self.cfg.get("smtp_port") or 587),
-                          timeout=TIMEOUT) as s:
+        sso = self._sso()
+        host, port = ((sso[2]["smtp"], sso[2]["port"]) if sso else
+                      (self.cfg.get("smtp_host") or "smtp.gmail.com", int(self.cfg.get("smtp_port") or 587)))
+        with smtplib.SMTP(host, port, timeout=TIMEOUT) as s:
+            s.ehlo()
             s.starttls()
-            s.login(self.cfg["address"], self.cfg["password"])
+            s.ehlo()
+            self._smtp_login(s)
             s.send_message(msg)
         return f"Handed to the mail server for {to}" + (f" with {', '.join(names)}" if names else "") + (
             ". Sent is not delivered: check email_list later for bounces or replies.")
@@ -425,9 +484,46 @@ class EmailConnector(Connector):
 class CalendarConnector(Connector):
     key = "calendar"
     label = "Calendar"
-    description = "Read events from a calendar's secret iCal (.ics) address — Google, Outlook or Apple."
+    description = "Read your calendar. Sign in with Google or Microsoft — or paste a secret iCal (.ics) address."
     icon = "📅"
     fields = [{"name": "ics_urls", "label": "iCal URLs (one per line)", "type": "textarea"}]
+    sso = ["google", "microsoft"]
+
+    def _sso_events(self, prov: str, start, end) -> list[tuple[str, str, str, str]]:
+        import datetime as dt
+
+        from . import accounts
+
+        rows = []
+        if prov == "google":
+            r = requests.get("https://www.googleapis.com/calendar/v3/calendars/primary/events", timeout=TIMEOUT,
+                             headers={"Authorization": f"Bearer {accounts.token('google')}"},
+                             params={"timeMin": start.astimezone().isoformat(), "timeMax": end.astimezone().isoformat(),
+                                     "singleEvents": "true", "orderBy": "startTime", "maxResults": 100})
+            r.raise_for_status()
+            for ev in r.json().get("items", []):
+                s = ev.get("start", {})
+                if "dateTime" in s:
+                    when = dt.datetime.fromisoformat(s["dateTime"].replace("Z", "+00:00")).astimezone()
+                    label = f"{when:%a %d %b %H:%M}"
+                else:
+                    when = dt.date.fromisoformat(s.get("date", "1970-01-01"))
+                    label = f"{when:%a %d %b} (all day)"
+                rows.append((str(when), label, ev.get("summary", ""), ev.get("location", "")))
+        else:
+            r = requests.get("https://graph.microsoft.com/v1.0/me/calendarView", timeout=TIMEOUT,
+                             headers={"Authorization": f"Bearer {accounts.token('microsoft', 'graph')}",
+                                      "Prefer": 'outlook.timezone="UTC"'},
+                             params={"startDateTime": start.astimezone(dt.timezone.utc).isoformat(),
+                                     "endDateTime": end.astimezone(dt.timezone.utc).isoformat(),
+                                     "$orderby": "start/dateTime", "$top": 100})
+            r.raise_for_status()
+            for ev in r.json().get("value", []):
+                when = dt.datetime.fromisoformat(ev["start"]["dateTime"][:19]).replace(
+                    tzinfo=dt.timezone.utc).astimezone()
+                label = f"{when:%a %d %b}" + (" (all day)" if ev.get("isAllDay") else f" {when:%H:%M}")
+                rows.append((str(when), label, ev.get("subject", ""), (ev.get("location") or {}).get("displayName", "")))
+        return rows
 
     def events(self, days: int = 7, days_back: int = 0) -> str:
         import datetime as dt
@@ -437,8 +533,8 @@ class CalendarConnector(Connector):
 
         start = dt.datetime.now() - dt.timedelta(days=days_back)
         end = dt.datetime.now() + dt.timedelta(days=days)
-        rows = []
-        for url in [u.strip() for u in self.cfg.get("ics_urls", "").splitlines() if u.strip()]:
+        rows = self._sso_events(prov, start, end) if (prov := self.sign_in()) else []
+        for url in [u.strip() for u in self.cfg.get("ics_urls", "").splitlines() if u.strip()] if not prov else []:
             cal = icalendar.Calendar.from_ical(requests.get(url, headers=UA, timeout=TIMEOUT).content)
             for ev in recurring_ical_events.of(cal).between(start, end):
                 when = ev.get("DTSTART").dt
